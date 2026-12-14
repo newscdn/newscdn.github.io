@@ -56,7 +56,7 @@
   </head>
   <body>
     <main class="box" id="status-box">
-      <div class="brand">newscdn.github.io</div>
+      <div class="brand" id="brand-host">newscdn.github.io</div>
       <h1 id="heading">Memeriksa tautan tujuan...</h1>
       <p id="message">Mohon tunggu sebentar, Anda sedang diarahkan ke halaman tujuan.</p>
       <a class="btn" id="action-link" href="/" style="display:none;">Buka Halaman Tujuan</a>
@@ -178,36 +178,63 @@
           return;
         }
 
-        var docId = toBase64Url(pathSlug);
-        var endpoint =
-          'https://firestore.googleapis.com/v1/projects/' +
-          encodeURIComponent(PROJECT_ID) +
-          '/databases/' +
-          encodeURIComponent(DATABASE_ID) +
-          '/documents/redirects/' +
-          encodeURIComponent(docId) +
-          '?key=' +
-          encodeURIComponent(API_KEY);
+        function fetchRedirectDoc(keyStr) {
+          var docId = toBase64Url(keyStr);
+          var endpoint =
+            'https://firestore.googleapis.com/v1/projects/' +
+            encodeURIComponent(PROJECT_ID) +
+            '/databases/' +
+            encodeURIComponent(DATABASE_ID) +
+            '/documents/redirects/' +
+            encodeURIComponent(docId) +
+            '?key=' +
+            encodeURIComponent(API_KEY);
 
-        fetch(endpoint, { cache: 'no-store' })
-          .then(function (res) {
-            if (!res.ok) throw new Error('firestore miss');
-            return res.json();
-          })
+          return fetch(endpoint, { cache: 'no-store' })
+            .then(function (res) {
+              if (!res.ok) return null;
+              return res.json();
+            })
+            .catch(function () {
+              return null;
+            });
+        }
+
+        var currentHost = String(window.location.hostname || '').toLowerCase();
+        var brandEl = document.getElementById('brand-host');
+        if (brandEl && currentHost) {
+          brandEl.textContent = currentHost;
+        }
+
+        function getDocStatus(doc) {
+          if (!doc || !doc.fields) return 'missing';
+          var fields = doc.fields;
+          var active = fields.active ? fields.active.booleanValue : false;
+          if (active !== true) return 'inactive';
+          var targetUrl = fields.targetUrl ? fields.targetUrl.stringValue : '';
+          var title = fields.title ? fields.title.stringValue : '';
+          var delayVal = fields.delaySeconds
+            ? Number(fields.delaySeconds.integerValue || fields.delaySeconds.doubleValue || 0)
+            : 0;
+          return performRedirect({ url: targetUrl, title: title, delay: delayVal })
+            ? 'redirected'
+            : 'inactive';
+        }
+
+        var scopedKey = currentHost ? currentHost + '/' + pathSlug : pathSlug;
+
+        fetchRedirectDoc(scopedKey)
           .then(function (doc) {
-            var fields = (doc && doc.fields) || {};
-            var active = fields.active ? fields.active.booleanValue : false;
-            var targetUrl = fields.targetUrl ? fields.targetUrl.stringValue : '';
-            var title = fields.title ? fields.title.stringValue : '';
-            var delayVal = fields.delaySeconds
-              ? Number(fields.delaySeconds.integerValue || fields.delaySeconds.doubleValue || 0)
-              : 0;
-
-            if (
-              active === true &&
-              performRedirect({ url: targetUrl, title: title, delay: delayVal })
-            ) {
-              return true;
+            var status = getDocStatus(doc);
+            if (status === 'redirected') return true;
+            if (status === 'inactive') return false;
+            if (scopedKey !== pathSlug) {
+              return fetchRedirectDoc(pathSlug).then(function (legacyDoc) {
+                var legacyStatus = getDocStatus(legacyDoc);
+                if (legacyStatus === 'redirected') return true;
+                if (legacyStatus === 'inactive') return false;
+                return checkLinksJsonFallback(pathSlug);
+              });
             }
             return checkLinksJsonFallback(pathSlug);
           })
