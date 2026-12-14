@@ -171,7 +171,9 @@ export function generate404Html(links: ShortLinkItem[], settings: DomainSettings
     };
   }
   const inlineMapJson = safeJsonForInlineScript(compactMap);
-  const fallbackJson = safeJsonForInlineScript(settings.rootFallbackUrl.trim());
+  const fallbackJson = safeJsonForInlineScript(
+    settings.rootFallbackUrl.trim() || 'https://asiafilm.org/4/8796685a7ba81bc75caa1606d8681caf'
+  );
   const brandName = escapeHtml(settings.brandName || 'NewsCDN');
 
   return `<!doctype html>
