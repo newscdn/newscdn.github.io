@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="id">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Mengalihkan... — NewsCDN</title>
+    <meta name="robots" content="noindex, nofollow" />
+    <style>
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        background: #f8fafc;
+        color: #0f172a;
+      }
+      .box {
+        width: 100%;
+        max-width: 440px;
+        background: #ffffff;
+        border: 1px solid #e2e8f0;
+        border-radius: 12px;
+        padding: 28px;
+        box-sizing: border-box;
+      }
+      .brand {
+        font-size: 13px;
+        font-weight: 600;
+        color: #64748b;
+        margin-bottom: 10px;
+      }
+      h1 {
+        font-size: 18px;
+        margin: 0 0 8px;
+      }
+      p {
+        font-size: 14px;
+        color: #475569;
+        line-height: 1.6;
+        margin: 0 0 18px;
+      }
+      .btn {
+        display: inline-block;
+        padding: 10px 16px;
+        background: #0f172a;
+        color: #ffffff;
+        text-decoration: none;
+        border-radius: 8px;
+        font-size: 14px;
+        font-weight: 600;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="box" id="status-box">
+      <div class="brand">newscdn.github.io</div>
+      <h1 id="heading">Memeriksa tautan tujuan...</h1>
+      <p id="message">Mohon tunggu sebentar, Anda sedang diarahkan ke halaman tujuan.</p>
+      <a class="btn" id="action-link" href="/" style="display:none;">Buka Halaman Tujuan</a>
+    </main>
+    <script>
+      (function () {
+        var PROJECT_ID = 'gen-lang-client-0124081074';
+        var DATABASE_ID = 'ai-studio-newscdnshortlink-35f70a82-1713-4a04-85fd-cff508cd10af';
+        var API_KEY = 'AIzaSyAYByBj-tYNoBuAZQseEM9pGQOAoCKs8ck';
+
+        function normalizeSlug(raw) {
+          try {
+            return decodeURIComponent(String(raw || ''))
+              .toLowerCase()
+              .replace(/^\/+|\/+$/g, '');
+          } catch (e) {
+            return String(raw || '').toLowerCase().replace(/^\/+|\/+$/g, '');
+          }
+        }
+
+        function toBase64Url(text) {
+          var bytes = new TextEncoder().encode(text);
+          var binary = '';
+          for (var i = 0; i < bytes.length; i++) {
+            binary += String.fromCharCode(bytes[i]);
+          }
+          return btoa(binary)
+            .replace(/\+/g, '-')
+            .replace(/\//g, '_')
+            .replace(/=+$/g, '')
+            .slice(0, 128);
+        }
+
+        function isSafeHttpUrl(url) {
+          return typeof url === 'string' && /^https?:\/\//i.test(url.trim());
+        }
+
+        function performRedirect(entry) {
+          if (!entry || !isSafeHttpUrl(entry.url)) return false;
+          var btn = document.getElementById('action-link');
+          var heading = document.getElementById('heading');
+          var message = document.getElementById('message');
+          if (heading) heading.textContent = entry.title || 'Mengalihkan ke halaman tujuan';
+          if (btn) {
+            btn.href = entry.url;
+            btn.style.display = 'inline-block';
+          }
+          var delayMs = Math.max(0, Number(entry.delay) || 0) * 1000;
+          if (delayMs <= 0) {
+            window.location.replace(entry.url);
+          } else {
+            if (message) {
+              message.textContent = 'Anda akan dialihkan dalam ' + Math.round(delayMs / 1000) + ' detik.';
+            }
+            setTimeout(function () {
+              window.location.replace(entry.url);
+            }, delayMs);
+          }
+          return true;
+        }
+
+        function showNotFound() {
+          var heading = document.getElementById('heading');
+          var message = document.getElementById('message');
+          var btn = document.getElementById('action-link');
+          if (heading) heading.textContent = 'Short link tidak ditemukan';
+          if (message) {
+            message.textContent = 'Tautan yang Anda buka belum terdaftar atau sudah dinonaktifkan.';
+          }
+          if (btn) {
+            btn.textContent = 'Kembali ke Beranda';
+            btn.href = '/';
+            btn.style.display = 'inline-block';
+          }
+        }
+
+        function checkLinksJsonFallback(pathSlug) {
+          return fetch('/links.json', { cache: 'no-store' })
+            .then(function (res) {
+              if (!res.ok) throw new Error('not found');
+              return res.json();
+            })
+            .then(function (data) {
+              var links = (data && data.links) || {};
+              var matched = links[pathSlug];
+              if (!matched) {
+                var keys = Object.keys(links);
+                for (var i = 0; i < keys.length; i++) {
+                  if (normalizeSlug(keys[i]) === pathSlug) {
+                    matched = links[keys[i]];
+                    break;
+                  }
+                }
+              }
+              if (matched && matched.active !== false && performRedirect(matched)) {
+                return true;
+              }
+              return false;
+            })
+            .catch(function () {
+              return false;
+            });
+        }
+
+        var pathSlug = normalizeSlug(window.location.pathname);
+        if (!pathSlug) {
+          window.location.replace('/');
+          return;
+        }
+
+        var docId = toBase64Url(pathSlug);
+        var endpoint =
+          'https://firestore.googleapis.com/v1/projects/' +
+          encodeURIComponent(PROJECT_ID) +
+          '/databases/' +
+          encodeURIComponent(DATABASE_ID) +
+          '/documents/redirects/' +
+          encodeURIComponent(docId) +
+          '?key=' +
+          encodeURIComponent(API_KEY);
+
+        fetch(endpoint, { cache: 'no-store' })
+          .then(function (res) {
+            if (!res.ok) throw new Error('firestore miss');
+            return res.json();
+          })
+          .then(function (doc) {
+            var fields = (doc && doc.fields) || {};
+            var active = fields.active ? fields.active.booleanValue : false;
+            var targetUrl = fields.targetUrl ? fields.targetUrl.stringValue : '';
+            var title = fields.title ? fields.title.stringValue : '';
+            var delayVal = fields.delaySeconds
+              ? Number(fields.delaySeconds.integerValue || fields.delaySeconds.doubleValue || 0)
+              : 0;
+
+            if (
+              active === true &&
+              performRedirect({ url: targetUrl, title: title, delay: delayVal })
+            ) {
+              return true;
+            }
+            return checkLinksJsonFallback(pathSlug);
+          })
+          .then(function (handled) {
+            if (handled === false) showNotFound();
+          })
+          .catch(function () {
+            checkLinksJsonFallback(pathSlug).then(function (ok) {
+              if (!ok) showNotFound();
+            });
+          });
+      })();
+    </script>
+  </body>
+</html>
