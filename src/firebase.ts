@@ -1,11 +1,23 @@
 import { initializeApp } from 'firebase/app';
-import { GoogleAuthProvider, getAuth } from 'firebase/auth';
+import { GoogleAuthProvider, User, getAuth } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 import { DomainSettings, PlatformType, RedirectMode, ShortLinkItem } from './types/shortlink';
 import { sanitizeDomain, sanitizeSlug } from './utils/urlHelpers';
 
-export const OWNER_EMAIL = 'ujanganusholeh@gmail.com';
+const OWNER_EMAIL_SHA256 =
+  '45f1e7fd26b045ef99177d109049603b7d4a3b901dd676bbc116cfb2abf81fb5';
+
+export async function checkIsOwnerAccount(user: User | null): Promise<boolean> {
+  if (!user || !user.emailVerified || !user.email) return false;
+  const normalized = user.email.trim().toLowerCase();
+  const data = new TextEncoder().encode(normalized);
+  const hashBuffer = await crypto.subtle.digest('SHA-256', data);
+  const hashHex = Array.from(new Uint8Array(hashBuffer))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+  return hashHex === OWNER_EMAIL_SHA256;
+}
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
