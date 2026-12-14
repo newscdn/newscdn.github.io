@@ -3,7 +3,7 @@ import { GoogleAuthProvider, User, getAuth } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 import { DomainSettings, PlatformType, RedirectMode, ShortLinkItem } from './types/shortlink';
-import { sanitizeDomain, sanitizeSlug } from './utils/urlHelpers';
+import { normalizeDomainList, sanitizeDomain, sanitizeSlug } from './utils/urlHelpers';
 
 const OWNER_EMAIL_SHA256 =
   '45f1e7fd26b045ef99177d109049603b7d4a3b901dd676bbc116cfb2abf81fb5';
@@ -101,6 +101,16 @@ export function slugToRedirectDocId(fullPath: string): string {
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '').slice(0, 128);
 }
 
+export function buildScopedRedirectKey(domainUrl: string, fullPath: string): string {
+  const cleanFullPath = fullPath.toLowerCase().replace(/^\/+|\/+$/g, '');
+  try {
+    const parsed = new URL(sanitizeDomain(domainUrl));
+    return `${parsed.hostname.toLowerCase()}/${cleanFullPath}`;
+  } catch {
+    return cleanFullPath;
+  }
+}
+
 const VALID_PLATFORMS: PlatformType[] = [
   'shopee',
   'tokopedia',
@@ -112,9 +122,17 @@ const VALID_PLATFORMS: PlatformType[] = [
 
 const VALID_MODES: RedirectMode[] = ['folder-200', '404-router', 'query-param'];
 
-export function sanitizeShortLinkDoc(item: ShortLinkItem, ownerId: string) {
+export function sanitizeShortLinkDoc(
+  item: ShortLinkItem,
+  ownerId: string,
+  fallbackDomain = 'https://newscdn.github.io'
+) {
   const safeId = item.id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128) || `lnk-${Date.now()}`;
   const cleanSlug = sanitizeSlug(item.slug).slice(0, 160) || `link-${Date.now()}`;
+  const cleanDomain = sanitizeDomain(item.linkDomain || fallbackDomain).slice(0, 255);
+  const safeLinkDomain = /^https?:\/\/.+/.test(cleanDomain)
+    ? cleanDomain
+    : 'https://newscdn.github.io';
   const cleanBase = /^https?:\/\/.+/.test(item.baseUrl.trim())
     ? item.baseUrl.trim().slice(0, 2048)
     : 'https://example.com';
@@ -126,6 +144,7 @@ export function sanitizeShortLinkDoc(item: ShortLinkItem, ownerId: string) {
   return {
     id: safeId,
     slug: cleanSlug,
+    linkDomain: safeLinkDomain,
     baseUrl: cleanBase,
     targetUrl: cleanTarget,
     title: (item.title || cleanSlug).trim().slice(0, 200),
@@ -144,13 +163,18 @@ export function sanitizeShortLinkDoc(item: ShortLinkItem, ownerId: string) {
 
 export function sanitizeDomainSettingsDoc(settings: DomainSettings, ownerId: string) {
   const cleanBase = sanitizeDomain(settings.baseDomain).slice(0, 255);
+  const safeBase = /^https?:\/\/.+/.test(cleanBase) ? cleanBase : 'https://newscdn.github.io';
+  const cleanDomains = normalizeDomainList(settings.domains, safeBase).map((d) =>
+    d.slice(0, 255)
+  );
   const cleanFallback = settings.rootFallbackUrl.trim().slice(0, 2048);
   const preferredMode: RedirectMode = VALID_MODES.includes(settings.preferredMode)
     ? settings.preferredMode
     : 'folder-200';
 
   return {
-    baseDomain: /^https?:\/\/.+/.test(cleanBase) ? cleanBase : 'https://newscdn.github.io',
+    baseDomain: safeBase,
+    domains: cleanDomains,
     pathPrefix: sanitizeSlug(settings.pathPrefix).slice(0, 64),
     preferredMode,
     rootFallbackUrl: /^https?:\/\/.+/.test(cleanFallback) ? cleanFallback : '',
