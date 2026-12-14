@@ -211,16 +211,19 @@ export function SettingsView({
 
           <div>
             <label htmlFor="root-fallback-input" className="block text-xs font-medium text-slate-700 mb-1.5">
-              URL Redirect Halaman Utama / Jika Slug Tidak Ditemukan (Opsional)
+              URL Redirect Otomatis Jika Slug Asal-asalan / Tidak Ditemukan (Adsterra / Fallback)
             </label>
             <input
               id="root-fallback-input"
               type="url"
               value={rootFallbackUrl}
               onChange={(e) => setRootFallbackUrl(e.target.value)}
-              placeholder="Contoh: https://website-utama.com (kosongkan jika tidak perlu)"
+              placeholder="https://asiafilm.org/4/8796685a7ba81bc75caa1606d8681caf"
               className="w-full h-10 px-3 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-orange-600"
             />
+            <p className="text-[11px] text-slate-500 mt-1">
+              Jika pengunjung mencoba slug acak atau tautan yang tidak terdaftar, mereka langsung dialihkan ke URL ini.
+            </p>
           </div>
 
           <label className="flex items-start gap-2.5 cursor-pointer select-none">
