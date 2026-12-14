@@ -1,0 +1,210 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Global Hardened Primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner() {
+      return isVerifiedUser()
+        && request.auth.token.email == 'ujanganusholeh@gmail.com';
+    }
+
+    function isValidPlatform(platform) {
+      return platform is string
+        && platform.size() <= 20
+        && platform in ['shopee', 'tokopedia', 'tiktok', 'lazada', 'blibli', 'custom'];
+    }
+
+    function isValidPreferredMode(mode) {
+      return mode is string
+        && mode.size() <= 32
+        && mode in ['folder-200', '404-router', 'query-param'];
+    }
+
+    function isValidHttpUrl(url) {
+      return url is string && url.size() >= 8 && url.size() <= 2048 && url.matches('^https?://.+');
+    }
+
+    function isValidOptionalHttpUrl(url) {
+      return url is string && url.size() <= 2048 && (url == '' || url.matches('^https?://.+'));
+    }
+
+    // Validation Blueprint: ShortLink
+    function isValidShortLink(data, linkId) {
+      return data.keys().hasAll([
+          'id', 'slug', 'baseUrl', 'targetUrl', 'title', 'description',
+          'platform', 'category', 'delaySeconds', 'active',
+          'utmSource', 'utmMedium', 'utmCampaign', 'shopeeSubId',
+          'ownerId', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'slug', 'baseUrl', 'targetUrl', 'title', 'description',
+          'platform', 'category', 'delaySeconds', 'active',
+          'utmSource', 'utmMedium', 'utmCampaign', 'shopeeSubId',
+          'ownerId', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id == linkId && isValidId(data.id)
+        && data.slug is string && data.slug.size() >= 1 && data.slug.size() <= 160 && data.slug.matches('^[a-z0-9\\-_/.]+$')
+        && isValidHttpUrl(data.baseUrl)
+        && isValidHttpUrl(data.targetUrl)
+        && data.title is string && data.title.size() <= 200
+        && data.description is string && data.description.size() <= 500
+        && isValidPlatform(data.platform)
+        && data.category is string && data.category.size() <= 60
+        && data.delaySeconds is number && data.delaySeconds >= 0 && data.delaySeconds <= 10
+        && data.active is bool
+        && data.utmSource is string && data.utmSource.size() <= 100
+        && data.utmMedium is string && data.utmMedium.size() <= 100
+        && data.utmCampaign is string && data.utmCampaign.size() <= 100
+        && data.shopeeSubId is string && data.shopeeSubId.size() <= 100
+        && data.ownerId is string && isValidId(data.ownerId) && data.ownerId == request.auth.uid
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: DomainSetting
+    function isValidDomainSetting(data) {
+      return data.keys().hasAll([
+          'baseDomain', 'pathPrefix', 'preferredMode', 'rootFallbackUrl',
+          'brandName', 'defaultDelaySeconds', 'defaultSlugSuffix',
+          'showPublicDirectoryOnRoot', 'ownerId', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'baseDomain', 'pathPrefix', 'preferredMode', 'rootFallbackUrl',
+          'brandName', 'defaultDelaySeconds', 'defaultSlugSuffix',
+          'showPublicDirectoryOnRoot', 'ownerId', 'updatedAt'
+        ])
+        && data.baseDomain is string && data.baseDomain.size() >= 8 && data.baseDomain.size() <= 255 && data.baseDomain.matches('^https?://.+')
+        && data.pathPrefix is string && data.pathPrefix.size() <= 64
+        && isValidPreferredMode(data.preferredMode)
+        && isValidOptionalHttpUrl(data.rootFallbackUrl)
+        && data.brandName is string && data.brandName.size() >= 1 && data.brandName.size() <= 100
+        && data.defaultDelaySeconds is number && data.defaultDelaySeconds >= 0 && data.defaultDelaySeconds <= 10
+        && data.defaultSlugSuffix is string && data.defaultSlugSuffix.size() <= 24
+        && data.showPublicDirectoryOnRoot is bool
+        && data.ownerId is string && isValidId(data.ownerId) && data.ownerId == request.auth.uid
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: PublicRedirect (zero PII)
+    function isValidPublicRedirect(data) {
+      return data.keys().hasAll([
+          'linkId', 'fullPath', 'targetUrl', 'title',
+          'delaySeconds', 'active', 'ownerId', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'linkId', 'fullPath', 'targetUrl', 'title',
+          'delaySeconds', 'active', 'ownerId', 'updatedAt'
+        ])
+        && data.linkId is string && isValidId(data.linkId)
+        && data.fullPath is string && data.fullPath.size() >= 1 && data.fullPath.size() <= 200 && data.fullPath.matches('^[a-z0-9\\-_/.]+$')
+        && isValidHttpUrl(data.targetUrl)
+        && data.title is string && data.title.size() <= 200
+        && data.delaySeconds is number && data.delaySeconds >= 0 && data.delaySeconds <= 10
+        && data.active is bool
+        && data.ownerId is string && isValidId(data.ownerId) && data.ownerId == request.auth.uid
+        && data.updatedAt is timestamp;
+    }
+
+    // Owner-only Short Links Collection
+    match /links/{linkId} {
+      allow get: if isValidId(linkId) && isOwner() && existing().ownerId == request.auth.uid;
+      allow list: if isOwner() && existing().ownerId == request.auth.uid;
+      allow create: if isOwner()
+        && isValidId(linkId)
+        && isValidShortLink(incoming(), linkId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner()
+        && isValidId(linkId)
+        && isValidShortLink(incoming(), linkId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'slug', 'baseUrl', 'targetUrl', 'title', 'description',
+            'platform', 'category', 'delaySeconds', 'active',
+            'utmSource', 'utmMedium', 'utmCampaign', 'shopeeSubId',
+            'updatedAt'
+          ]) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['active', 'updatedAt'])
+        );
+      allow delete: if isValidId(linkId) && isOwner() && existing().ownerId == request.auth.uid;
+    }
+
+    // Owner-only Domain Settings Document
+    match /settings/{settingId} {
+      allow get: if isValidId(settingId) && settingId == 'domain' && isOwner() && existing().ownerId == request.auth.uid;
+      allow list: if false;
+      allow create: if isOwner()
+        && isValidId(settingId)
+        && settingId == 'domain'
+        && isValidDomainSetting(incoming())
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner()
+        && isValidId(settingId)
+        && settingId == 'domain'
+        && isValidDomainSetting(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'baseDomain', 'pathPrefix', 'preferredMode', 'rootFallbackUrl',
+          'brandName', 'defaultDelaySeconds', 'defaultSlugSuffix',
+          'showPublicDirectoryOnRoot', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // Public single-document redirect resolution (no list/scrape allowed)
+    match /redirects/{redirectId} {
+      allow get: if isValidId(redirectId) && (
+        existing().active == true ||
+        (isOwner() && existing().ownerId == request.auth.uid)
+      );
+      allow list: if false;
+      allow create: if isOwner()
+        && isValidId(redirectId)
+        && isValidPublicRedirect(incoming())
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/links/$(incoming().linkId));
+      allow update: if isOwner()
+        && isValidId(redirectId)
+        && isValidPublicRedirect(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/links/$(incoming().linkId))
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'linkId', 'fullPath', 'targetUrl', 'title',
+            'delaySeconds', 'active', 'updatedAt'
+          ]) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['active', 'updatedAt'])
+        );
+      allow delete: if isValidId(redirectId) && isOwner() && existing().ownerId == request.auth.uid;
+    }
+  }
+}

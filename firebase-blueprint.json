@@ -1,0 +1,274 @@
+{
+  "entities": {
+    "ShortLink": {
+      "title": "ShortLink",
+      "description": "Private dashboard record for a shortened URL and its redirect configuration.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique document ID matching the Firestore key.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "slug": {
+          "type": "string",
+          "description": "Short path slug with optional file suffix such as pjxgbq.mp4.",
+          "minLength": 1,
+          "maxLength": 160,
+          "pattern": "^[a-z0-9\\-_/.]+$"
+        },
+        "baseUrl": {
+          "type": "string",
+          "description": "Original destination URL before tracking parameters.",
+          "minLength": 8,
+          "maxLength": 2048,
+          "pattern": "^https?://.+"
+        },
+        "targetUrl": {
+          "type": "string",
+          "description": "Final destination URL after optional tracking parameters.",
+          "minLength": 8,
+          "maxLength": 2048,
+          "pattern": "^https?://.+"
+        },
+        "title": {
+          "type": "string",
+          "description": "Display title and OpenGraph heading.",
+          "maxLength": 200
+        },
+        "description": {
+          "type": "string",
+          "description": "Short description for OpenGraph preview.",
+          "maxLength": 500
+        },
+        "platform": {
+          "type": "string",
+          "description": "Detected destination platform.",
+          "enum": ["shopee", "tokopedia", "tiktok", "lazada", "blibli", "custom"],
+          "maxLength": 20
+        },
+        "category": {
+          "type": "string",
+          "description": "Category label.",
+          "maxLength": 60
+        },
+        "delaySeconds": {
+          "type": "number",
+          "description": "Redirect delay in seconds (0-10)."
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether the short link is active."
+        },
+        "utmSource": {
+          "type": "string",
+          "description": "Optional UTM source parameter.",
+          "maxLength": 100
+        },
+        "utmMedium": {
+          "type": "string",
+          "description": "Optional UTM medium parameter.",
+          "maxLength": 100
+        },
+        "utmCampaign": {
+          "type": "string",
+          "description": "Optional UTM campaign parameter.",
+          "maxLength": 100
+        },
+        "shopeeSubId": {
+          "type": "string",
+          "description": "Optional Shopee affiliate sub_id parameter.",
+          "maxLength": 100
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "slug",
+        "baseUrl",
+        "targetUrl",
+        "title",
+        "description",
+        "platform",
+        "category",
+        "delaySeconds",
+        "active",
+        "utmSource",
+        "utmMedium",
+        "utmCampaign",
+        "shopeeSubId",
+        "ownerId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "DomainSetting": {
+      "title": "DomainSetting",
+      "description": "Owner domain configuration and defaults for GitHub Pages short links.",
+      "type": "object",
+      "properties": {
+        "baseDomain": {
+          "type": "string",
+          "description": "Primary GitHub Pages domain URL.",
+          "minLength": 8,
+          "maxLength": 255,
+          "pattern": "^https?://.+"
+        },
+        "pathPrefix": {
+          "type": "string",
+          "description": "Optional path prefix before short link slugs.",
+          "maxLength": 64
+        },
+        "preferredMode": {
+          "type": "string",
+          "description": "Primary short link URL mode.",
+          "enum": ["folder-200", "404-router", "query-param"],
+          "maxLength": 32
+        },
+        "rootFallbackUrl": {
+          "type": "string",
+          "description": "Optional fallback URL when slug is not found.",
+          "maxLength": 2048
+        },
+        "brandName": {
+          "type": "string",
+          "description": "Brand title shown on redirect pages.",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "defaultDelaySeconds": {
+          "type": "number",
+          "description": "Default redirect delay in seconds (0-10)."
+        },
+        "defaultSlugSuffix": {
+          "type": "string",
+          "description": "Default extension suffix such as .mp4.",
+          "maxLength": 24
+        },
+        "showPublicDirectoryOnRoot": {
+          "type": "boolean",
+          "description": "Whether exported static root index lists active links."
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp."
+        }
+      },
+      "required": [
+        "baseDomain",
+        "pathPrefix",
+        "preferredMode",
+        "rootFallbackUrl",
+        "brandName",
+        "defaultDelaySeconds",
+        "defaultSlugSuffix",
+        "showPublicDirectoryOnRoot",
+        "ownerId",
+        "updatedAt"
+      ]
+    },
+    "PublicRedirect": {
+      "title": "PublicRedirect",
+      "description": "Minimal PII-free single-document lookup entry used by static 404.html to redirect active short links.",
+      "type": "object",
+      "properties": {
+        "linkId": {
+          "type": "string",
+          "description": "Reference to the parent ShortLink document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fullPath": {
+          "type": "string",
+          "description": "Normalized full slug path (with optional prefix and suffix).",
+          "minLength": 1,
+          "maxLength": 200,
+          "pattern": "^[a-z0-9\\-_/.]+$"
+        },
+        "targetUrl": {
+          "type": "string",
+          "description": "Destination redirect URL.",
+          "minLength": 8,
+          "maxLength": 2048,
+          "pattern": "^https?://.+"
+        },
+        "title": {
+          "type": "string",
+          "description": "Public page title shown during redirect.",
+          "maxLength": 200
+        },
+        "delaySeconds": {
+          "type": "number",
+          "description": "Redirect delay in seconds (0-10)."
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether redirect resolution is active."
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp."
+        }
+      },
+      "required": [
+        "linkId",
+        "fullPath",
+        "targetUrl",
+        "title",
+        "delaySeconds",
+        "active",
+        "ownerId",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/links/{linkId}": {
+      "schema": { "$ref": "#/entities/ShortLink" },
+      "description": "Owner-only short link records managed in the dashboard."
+    },
+    "/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/DomainSetting" },
+      "description": "Owner-only domain configuration document (domain)."
+    },
+    "/redirects/{redirectId}": {
+      "schema": { "$ref": "#/entities/PublicRedirect" },
+      "description": "Public single-document get-only redirect targets indexed by base64url(fullPath), with list disabled."
+    }
+  }
+}

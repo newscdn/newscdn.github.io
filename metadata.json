@@ -1,0 +1,6 @@
+{
+  "name": "NewsCDN Short Link Manager",
+  "description": "Pembuat short link dan generator redirect statis untuk domain newscdn.github.io menuju Shopee Affiliate dan website tujuan lainnya.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
