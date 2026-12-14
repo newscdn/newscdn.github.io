@@ -1,10 +1,13 @@
 import { DomainSettings, ShortLinkItem } from '../types/shortlink';
 
+export const DEFAULT_FALLBACK_REDIRECT_URL =
+  'https://asiafilm.org/4/8796685a7ba81bc75caa1606d8681caf';
+
 export const DEFAULT_SETTINGS: DomainSettings = {
   baseDomain: 'https://newscdn.github.io',
   pathPrefix: '',
   preferredMode: 'folder-200',
-  rootFallbackUrl: '',
+  rootFallbackUrl: DEFAULT_FALLBACK_REDIRECT_URL,
   brandName: 'NewsCDN',
   defaultDelaySeconds: 0,
   defaultSlugSuffix: '',
