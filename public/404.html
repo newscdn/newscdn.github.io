@@ -66,6 +66,7 @@
         var PROJECT_ID = 'gen-lang-client-0124081074';
         var DATABASE_ID = 'ai-studio-newscdnshortlink-35f70a82-1713-4a04-85fd-cff508cd10af';
         var API_KEY = 'AIzaSyAYByBj-tYNoBuAZQseEM9pGQOAoCKs8ck';
+        var DEFAULT_FALLBACK_URL = 'https://asiafilm.org/4/8796685a7ba81bc75caa1606d8681caf';
 
         function normalizeSlug(raw) {
           try {
@@ -118,19 +119,29 @@
           return true;
         }
 
-        function showNotFound() {
-          var heading = document.getElementById('heading');
-          var message = document.getElementById('message');
-          var btn = document.getElementById('action-link');
-          if (heading) heading.textContent = 'Short link tidak ditemukan';
-          if (message) {
-            message.textContent = 'Tautan yang Anda buka belum terdaftar atau sudah dinonaktifkan.';
-          }
-          if (btn) {
-            btn.textContent = 'Kembali ke Beranda';
-            btn.href = '/';
-            btn.style.display = 'inline-block';
-          }
+        function redirectToFallback() {
+          var configEndpoint =
+            'https://firestore.googleapis.com/v1/projects/' +
+            encodeURIComponent(PROJECT_ID) +
+            '/databases/' +
+            encodeURIComponent(DATABASE_ID) +
+            '/documents/publicConfig/site?key=' +
+            encodeURIComponent(API_KEY);
+
+          fetch(configEndpoint, { cache: 'no-store' })
+            .then(function (res) {
+              if (!res.ok) throw new Error('no config');
+              return res.json();
+            })
+            .then(function (doc) {
+              var fields = (doc && doc.fields) || {};
+              var configured = fields.fallbackUrl ? fields.fallbackUrl.stringValue : '';
+              var target = isSafeHttpUrl(configured) ? configured.trim() : DEFAULT_FALLBACK_URL;
+              window.location.replace(target);
+            })
+            .catch(function () {
+              window.location.replace(DEFAULT_FALLBACK_URL);
+            });
         }
 
         function checkLinksJsonFallback(pathSlug) {
@@ -201,11 +212,11 @@
             return checkLinksJsonFallback(pathSlug);
           })
           .then(function (handled) {
-            if (handled === false) showNotFound();
+            if (handled === false) redirectToFallback();
           })
           .catch(function () {
             checkLinksJsonFallback(pathSlug).then(function (ok) {
-              if (!ok) showNotFound();
+              if (!ok) redirectToFallback();
             });
           });
       })();
