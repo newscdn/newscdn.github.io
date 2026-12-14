@@ -1,0 +1,417 @@
+import {
+  AlertCircle,
+  Check,
+  Copy,
+  Download,
+  FileCode2,
+  FolderArchive,
+  RefreshCw,
+  Upload,
+} from 'lucide-react';
+import React, { useMemo, useRef, useState } from 'react';
+import { DomainSettings, ShortLinkItem } from '../types/shortlink';
+import {
+  exportGitHubPagesZip,
+  generate404Html,
+  generateLinksJson,
+  generateRootIndexHtml,
+  generateStaticSlugHtml,
+} from '../utils/githubPagesGenerator';
+import { detectPlatform, getFullSlugPath, isValidHttpUrl, sanitizeDomain, sanitizeSlug } from '../utils/urlHelpers';
+
+interface ExportViewProps {
+  links: ShortLinkItem[];
+  settings: DomainSettings;
+  onImportLinks: (imported: ShortLinkItem[]) => void;
+}
+
+type FileTab = '404' | 'links' | 'index' | 'slug';
+
+export function ExportView({ links, settings, onImportLinks }: ExportViewProps) {
+  const activeLinks = useMemo(() => links.filter((l) => l.active), [links]);
+  const [selectedTab, setSelectedTab] = useState<FileTab>('404');
+  const [selectedSlugId, setSelectedSlugId] = useState<string>(activeLinks[0]?.id ?? '');
+  const [copiedCode, setCopiedCode] = useState(false);
+  const [isZipping, setIsZipping] = useState(false);
+  const [importMessage, setImportMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(
+    null
+  );
+  const [isFetchingRemote, setIsFetchingRemote] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const domain = sanitizeDomain(settings.baseDomain);
+  const selectedLink =
+    activeLinks.find((l) => l.id === selectedSlugId) ?? activeLinks[0] ?? null;
+
+  const currentCode = useMemo(() => {
+    if (selectedTab === '404') return generate404Html(links, settings);
+    if (selectedTab === 'links') return generateLinksJson(links, settings);
+    if (selectedTab === 'index') return generateRootIndexHtml(links, settings);
+    if (selectedTab === 'slug' && selectedLink) {
+      return generateStaticSlugHtml(selectedLink, settings);
+    }
+    return '// Pilih atau aktifkan minimal 1 short link terlebih dahulu.';
+  }, [selectedTab, links, settings, selectedLink]);
+
+  const currentFileName = useMemo(() => {
+    if (selectedTab === '404') return '404.html';
+    if (selectedTab === 'links') return 'links.json';
+    if (selectedTab === 'index') return 'index.html';
+    if (selectedTab === 'slug' && selectedLink) {
+      return `${getFullSlugPath(settings, selectedLink.slug)}/index.html`;
+    }
+    return 'index.html';
+  }, [selectedTab, selectedLink, settings]);
+
+  const handleDownloadZip = async () => {
+    setIsZipping(true);
+    try {
+      const blob = await exportGitHubPagesZip(links, settings);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      const cleanHost = domain.replace(/^https?:\/\//, '').replace(/[^a-z0-9.-]/gi, '-');
+      a.download = `${cleanHost}-shortlinks.zip`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } finally {
+      setIsZipping(false);
+    }
+  };
+
+  const handleDownloadSingleFile = () => {
+    const mime =
+      selectedTab === 'links' ? 'application/json;charset=utf-8' : 'text/html;charset=utf-8';
+    const blob = new Blob([currentCode], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = currentFileName.split('/').pop() || 'file.txt';
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleCopyCode = async () => {
+    try {
+      await navigator.clipboard.writeText(currentCode);
+      setCopiedCode(true);
+      setTimeout(() => setCopiedCode(false), 1800);
+    } catch {
+      // Abaikan jika clipboard diblokir
+    }
+  };
+
+  const parseAndImportJson = (rawText: string) => {
+    try {
+      const parsed = JSON.parse(rawText);
+      const rawMap = parsed?.links;
+      if (!rawMap || typeof rawMap !== 'object') {
+        setImportMessage({
+          type: 'err',
+          text: 'Format JSON tidak valid. Pastikan file memiliki properti "links".',
+        });
+        return;
+      }
+
+      const now = new Date().toISOString();
+      const prefix = sanitizeSlug(settings.pathPrefix);
+      const items: ShortLinkItem[] = [];
+
+      for (const [rawSlug, entry] of Object.entries(rawMap as Record<string, any>)) {
+        const targetUrl = String(entry?.url || '').trim();
+        if (!isValidHttpUrl(targetUrl)) continue;
+        let cleanSlug = sanitizeSlug(rawSlug);
+        if (prefix && cleanSlug.startsWith(`${prefix}/`)) {
+          cleanSlug = cleanSlug.slice(prefix.length + 1);
+        }
+        if (!cleanSlug) continue;
+
+        items.push({
+          id: `imp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          slug: cleanSlug,
+          baseUrl: targetUrl,
+          targetUrl,
+          title: String(entry?.title || cleanSlug),
+          description: String(entry?.description || ''),
+          platform: entry?.platform || detectPlatform(targetUrl),
+          category: 'Umum',
+          delaySeconds: Number(entry?.delay) || 0,
+          active: entry?.active !== false,
+          utmSource: '',
+          utmMedium: '',
+          utmCampaign: '',
+          shopeeSubId: '',
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
+
+      if (items.length === 0) {
+        setImportMessage({
+          type: 'err',
+          text: 'Tidak ditemukan tautan valid di dalam file JSON.',
+        });
+        return;
+      }
+
+      onImportLinks(items);
+      setImportMessage({
+        type: 'ok',
+        text: `Berhasil mengimpor ${items.length} short link dari links.json.`,
+      });
+    } catch {
+      setImportMessage({
+        type: 'err',
+        text: 'File gagal dibaca. Pastikan isinya berupa JSON yang valid.',
+      });
+    }
+  };
+
+  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        parseAndImportJson(reader.result);
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = '';
+  };
+
+  const handleFetchFromDomain = async () => {
+    setIsFetchingRemote(true);
+    setImportMessage(null);
+    try {
+      const res = await fetch(`${domain}/links.json`, { cache: 'no-store' });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const text = await res.text();
+      parseAndImportJson(text);
+    } catch {
+      setImportMessage({
+        type: 'err',
+        text: `Belum bisa mengambil ${domain}/links.json (belum diunggah atau dibatasi CORS). Gunakan tombol Unggah File links.json.`,
+      });
+    } finally {
+      setIsFetchingRemote(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <section className="bg-white border border-slate-200 rounded-xl p-6">
+        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+          <div className="max-w-2xl">
+            <h2 className="text-lg font-semibold text-slate-900">
+              Ekspor Paket GitHub Pages untuk {domain.replace(/^https?:\/\//, '')}
+            </h2>
+            <p className="text-sm text-slate-600 mt-1">
+              GitHub Pages menjalankan file statis secara langsung. Paket ZIP di bawah ini berisi{' '}
+              <span className="font-mono text-slate-800">index.html</span>,{' '}
+              <span className="font-mono text-slate-800">404.html</span>,{' '}
+              <span className="font-mono text-slate-800">links.json</span>, dan folder halaman{' '}
+              <span className="font-mono text-slate-800">HTTP 200 OK</span> untuk{' '}
+              <span className="font-mono tabular-nums font-semibold text-slate-900">
+                {activeLinks.length}
+              </span>{' '}
+              short link aktif Anda.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3 shrink-0">
+            <button
+              type="button"
+              onClick={handleDownloadZip}
+              disabled={isZipping}
+              className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-orange-600 rounded-lg hover:bg-orange-700 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
+            >
+              <FolderArchive className="w-4 h-4" />
+              <span>{isZipping ? 'Menyiapkan ZIP...' : 'Unduh Paket ZIP GitHub Pages'}</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="mt-6 pt-5 border-t border-slate-100 grid grid-cols-1 md:grid-cols-4 gap-4 text-xs text-slate-600">
+          <div>
+            <div className="font-semibold text-slate-900 mb-1">1. Unduh & Ekstrak ZIP</div>
+            <p>Klik tombol Unduh Paket ZIP lalu ekstrak seluruh isi folder di komputer Anda.</p>
+          </div>
+          <div>
+            <div className="font-semibold text-slate-900 mb-1">2. Buka Repo GitHub</div>
+            <p>
+              Masuk ke repository <span className="font-mono text-slate-800">newscdn/newscdn.github.io</span> di GitHub.
+            </p>
+          </div>
+          <div>
+            <div className="font-semibold text-slate-900 mb-1">3. Upload / Commit File</div>
+            <p>Unggah semua file hasil ekstrak ke root repository (branch main) dan commit.</p>
+          </div>
+          <div>
+            <div className="font-semibold text-slate-900 mb-1">4. Siap Dibagikan</div>
+            <p>
+              Tautan seperti <span className="font-mono text-slate-800">{domain.replace(/^https?:\/\//, '')}/{activeLinks[0] ? getFullSlugPath(settings, activeLinks[0].slug) : 'promo-shopee'}</span> langsung aktif.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <section className="bg-white border border-slate-200 rounded-xl p-6">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-4">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-900">
+              Sinkronisasi & Import Database links.json
+            </h3>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Sudah punya file <span className="font-mono">links.json</span> di repository Anda? Impor kembali ke sini untuk mengedit tanpa mulai dari nol.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="application/json,.json"
+              onChange={handleFileChange}
+              className="hidden"
+            />
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 whitespace-nowrap shrink-0"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              <span>Unggah File links.json</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleFetchFromDomain}
+              disabled={isFetchingRemote}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200 disabled:opacity-60 whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isFetchingRemote ? 'animate-spin' : ''}`} />
+              <span>Ambil dari {domain.replace(/^https?:\/\//, '')}</span>
+            </button>
+          </div>
+        </div>
+
+        {importMessage && (
+          <div
+            className={`flex items-center gap-2 px-3.5 py-2.5 rounded-lg text-xs font-medium ${
+              importMessage.type === 'ok'
+                ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                : 'bg-red-50 text-red-700 border border-red-200'
+            }`}
+          >
+            {importMessage.type === 'ok' ? (
+              <Check className="w-4 h-4 shrink-0" />
+            ) : (
+              <AlertCircle className="w-4 h-4 shrink-0" />
+            )}
+            <span>{importMessage.text}</span>
+          </div>
+        )}
+      </section>
+
+      <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="p-4 sm:p-5 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+          <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg overflow-x-auto">
+            <button
+              type="button"
+              onClick={() => setSelectedTab('404')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap shrink-0 ${
+                selectedTab === '404'
+                  ? 'bg-white text-slate-900 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              404.html (Router Utama)
+            </button>
+            <button
+              type="button"
+              onClick={() => setSelectedTab('links')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap shrink-0 ${
+                selectedTab === 'links'
+                  ? 'bg-white text-slate-900 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              links.json (Data Link)
+            </button>
+            <button
+              type="button"
+              onClick={() => setSelectedTab('index')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap shrink-0 ${
+                selectedTab === 'index'
+                  ? 'bg-white text-slate-900 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              index.html (Beranda)
+            </button>
+            <button
+              type="button"
+              onClick={() => setSelectedTab('slug')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap shrink-0 ${
+                selectedTab === 'slug'
+                  ? 'bg-white text-slate-900 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Halaman Statis Per Slug
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {selectedTab === 'slug' && activeLinks.length > 0 && (
+              <select
+                aria-label="Pilih slug untuk melihat HTML statis"
+                value={selectedLink?.id || ''}
+                onChange={(e) => setSelectedSlugId(e.target.value)}
+                className="h-9 px-2.5 text-xs font-mono bg-white border border-slate-300 rounded-lg text-slate-800"
+              >
+                {activeLinks.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    /{getFullSlugPath(settings, item.slug)}/index.html
+                  </option>
+                ))}
+              </select>
+            )}
+
+            <button
+              type="button"
+              onClick={handleCopyCode}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 whitespace-nowrap shrink-0"
+            >
+              {copiedCode ? (
+                <Check className="w-3.5 h-3.5 text-emerald-600" />
+              ) : (
+                <Copy className="w-3.5 h-3.5" />
+              )}
+              <span>{copiedCode ? 'Kode Tersalin' : 'Salin Kode'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleDownloadSingleFile}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 whitespace-nowrap shrink-0"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Unduh File Ini</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center gap-2 text-xs text-slate-600 font-mono">
+          <FileCode2 className="w-3.5 h-3.5 text-slate-400" />
+          <span>{currentFileName}</span>
+        </div>
+
+        <pre className="p-4 sm:p-5 bg-slate-950 text-slate-100 font-mono text-xs leading-relaxed overflow-x-auto max-h-[420px]">
+          <code>{currentCode}</code>
+        </pre>
+      </section>
+    </div>
+  );
+}
