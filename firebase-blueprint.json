@@ -255,6 +255,31 @@
         "ownerId",
         "updatedAt"
       ]
+    },
+    "PublicSiteConfig": {
+      "title": "PublicSiteConfig",
+      "description": "PII-free public fallback redirect URL used by 404.html when a requested slug does not exist.",
+      "type": "object",
+      "properties": {
+        "fallbackUrl": {
+          "type": "string",
+          "description": "Fallback redirect URL (e.g., Adsterra directlink) when a slug is missing or inactive.",
+          "maxLength": 2048
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp."
+        }
+      },
+      "required": ["fallbackUrl", "ownerId", "updatedAt"]
     }
   },
   "firestore": {
@@ -269,6 +294,10 @@
     "/redirects/{redirectId}": {
       "schema": { "$ref": "#/entities/PublicRedirect" },
       "description": "Public single-document get-only redirect targets indexed by base64url(fullPath), with list disabled."
+    },
+    "/publicConfig/{configId}": {
+      "schema": { "$ref": "#/entities/PublicSiteConfig" },
+      "description": "Public single-document get-only fallback redirect configuration (site)."
     }
   }
 }
