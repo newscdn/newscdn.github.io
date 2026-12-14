@@ -1,6 +1,5 @@
 import { Check, Lock, RotateCcw, Save, ShieldCheck } from 'lucide-react';
 import React, { useState } from 'react';
-import { OWNER_EMAIL } from '../firebase';
 import { DomainSettings, RedirectMode } from '../types/shortlink';
 import { sanitizeDomain, sanitizeSlug } from '../utils/urlHelpers';
 
@@ -285,7 +284,7 @@ export function SettingsView({
             <div>
               Akun pemilik aktif:{' '}
               <span className="font-mono font-semibold text-slate-900">
-                {userEmail || OWNER_EMAIL}
+                {userEmail}
               </span>
             </div>
             <p className="text-slate-500 leading-relaxed">
