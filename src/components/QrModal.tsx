@@ -15,7 +15,7 @@ export function QrModal({ link, settings, onClose }: QrModalProps) {
   const [pngDataUrl, setPngDataUrl] = useState<string>('');
   const [copied, setCopied] = useState(false);
 
-  const shortUrl = link ? buildShortUrl(settings, link.slug) : '';
+  const shortUrl = link ? buildShortUrl(settings, link.slug, undefined, link.linkDomain) : '';
 
   useEffect(() => {
     if (!link || !shortUrl) return;
