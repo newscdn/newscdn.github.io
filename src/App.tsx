@@ -1,0 +1,911 @@
+import { User, onAuthStateChanged, signOut } from 'firebase/auth';
+import {
+  Timestamp,
+  collection,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  query,
+  serverTimestamp,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import { FolderArchive, Menu } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { AuthGate } from './components/AuthGate';
+import { ExportView } from './components/ExportView';
+import { LinkComposer, NewShortLinkPayload } from './components/LinkComposer';
+import { LinkTable } from './components/LinkTable';
+import { PreviewRedirectView } from './components/PreviewRedirectView';
+import { QrModal } from './components/QrModal';
+import { SettingsView } from './components/SettingsView';
+import { Sidebar } from './components/Sidebar';
+import { DEFAULT_SETTINGS, INITIAL_LINKS } from './data/defaultData';
+import {
+  OWNER_EMAIL,
+  OperationType,
+  auth,
+  db,
+  handleFirestoreError,
+  sanitizeDomainSettingsDoc,
+  sanitizeShortLinkDoc,
+  slugToRedirectDocId,
+} from './firebase';
+import { ActiveView, DomainSettings, ShortLinkItem } from './types/shortlink';
+import { exportGitHubPagesZip } from './utils/githubPagesGenerator';
+import { loadLinks, loadSettings, saveLinks, saveSettings } from './utils/storage';
+import { getFullSlugPath, sanitizeDomain } from './utils/urlHelpers';
+
+const VIEW_TITLES: Record<ActiveView, string> = {
+  links: 'Daftar Short Link',
+  export: 'Ekspor GitHub Pages',
+  preview: 'Preview & Uji Redirect',
+  settings: 'Pengaturan Domain',
+};
+
+function timestampToIso(value: unknown): string {
+  if (value instanceof Timestamp) {
+    return value.toDate().toISOString();
+  }
+  if (typeof value === 'string' && value) {
+    return value;
+  }
+  return new Date().toISOString();
+}
+
+function getPublicRedirectQuerySlug(): string {
+  const params = new URLSearchParams(window.location.search);
+  const querySlug = params.get('go') || params.get('s') || params.get('to') || '';
+  const hashRaw = window.location.hash || '';
+  const hashSlug = hashRaw.startsWith('#/') ? hashRaw.slice(2) : '';
+  return (querySlug || hashSlug).trim().toLowerCase().replace(/^\/+|\/+$/g, '');
+}
+
+export default function App() {
+  const [queryRedirectSlug] = useState<string>(() => getPublicRedirectQuerySlug());
+  const [queryRedirectStatus, setQueryRedirectStatus] = useState<
+    'idle' | 'loading' | 'not-found'
+  >(() => (getPublicRedirectQuerySlug() ? 'loading' : 'idle'));
+
+  const [authReady, setAuthReady] = useState(false);
+  const [user, setUser] = useState<User | null>(null);
+  const [workspaceLoading, setWorkspaceLoading] = useState(false);
+
+  const [links, setLinks] = useState<ShortLinkItem[]>(() => loadLinks());
+  const [settings, setSettings] = useState<DomainSettings>(() => loadSettings());
+
+  const [activeView, setActiveView] = useState<ActiveView>('links');
+  const [editingLink, setEditingLink] = useState<ShortLinkItem | null>(null);
+  const [qrLink, setQrLink] = useState<ShortLinkItem | null>(null);
+  const [previewLinkId, setPreviewLinkId] = useState<string | null>(null);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [isExporting, setIsExporting] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  // Tangani short link mode query (?go=slug) tanpa meminta login
+  useEffect(() => {
+    if (!queryRedirectSlug) return;
+    let cancelled = false;
+
+    (async () => {
+      try {
+        const redirectDocId = slugToRedirectDocId(queryRedirectSlug);
+        const snap = await getDoc(doc(db, 'redirects', redirectDocId));
+        if (cancelled) return;
+        if (snap.exists()) {
+          const data = snap.data();
+          if (data?.active !== false && typeof data?.targetUrl === 'string' && data.targetUrl) {
+            const delayMs = Math.max(0, Number(data.delaySeconds) || 0) * 1000;
+            if (delayMs <= 0) {
+              window.location.replace(data.targetUrl);
+            } else {
+              setTimeout(() => {
+                window.location.replace(data.targetUrl);
+              }, delayMs);
+            }
+            return;
+          }
+        }
+      } catch {
+        // Fallback ke links.json jika tersedia
+      }
+
+      try {
+        const res = await fetch('/links.json', { cache: 'no-store' });
+        if (res.ok) {
+          const json = await res.json();
+          const entry = json?.links?.[queryRedirectSlug];
+          if (entry?.url && entry?.active !== false) {
+            window.location.replace(entry.url);
+            return;
+          }
+        }
+      } catch {
+        // Abaikan jika links.json tidak ada
+      }
+
+      if (!cancelled) {
+        setQueryRedirectStatus('not-found');
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [queryRedirectSlug]);
+
+  // Pantau status autentikasi Firebase
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (nextUser) => {
+      setUser(nextUser);
+      setAuthReady(true);
+    });
+    return unsubscribe;
+  }, []);
+
+  const isOwnerAuthenticated = Boolean(
+    user && user.emailVerified && user.email?.toLowerCase() === OWNER_EMAIL.toLowerCase()
+  );
+
+  // Muat pengaturan dan daftar short link dari Firestore saat pemilik terautentikasi
+  useEffect(() => {
+    if (!authReady || !isOwnerAuthenticated || !user) return;
+    let cancelled = false;
+    setWorkspaceLoading(true);
+
+    (async () => {
+      const uid = user.uid;
+      let loadedSettings = DEFAULT_SETTINGS;
+
+      try {
+        const settingsSnap = await getDoc(doc(db, 'settings', 'domain'));
+        if (cancelled) return;
+
+        if (settingsSnap.exists()) {
+          const raw = settingsSnap.data();
+          loadedSettings = {
+            ...DEFAULT_SETTINGS,
+            baseDomain: raw.baseDomain ?? DEFAULT_SETTINGS.baseDomain,
+            pathPrefix: raw.pathPrefix ?? DEFAULT_SETTINGS.pathPrefix,
+            preferredMode: raw.preferredMode ?? DEFAULT_SETTINGS.preferredMode,
+            rootFallbackUrl: raw.rootFallbackUrl ?? DEFAULT_SETTINGS.rootFallbackUrl,
+            brandName: raw.brandName ?? DEFAULT_SETTINGS.brandName,
+            defaultDelaySeconds: Number(raw.defaultDelaySeconds ?? DEFAULT_SETTINGS.defaultDelaySeconds),
+            defaultSlugSuffix: raw.defaultSlugSuffix ?? DEFAULT_SETTINGS.defaultSlugSuffix,
+            showPublicDirectoryOnRoot: Boolean(raw.showPublicDirectoryOnRoot),
+          };
+          setSettings(loadedSettings);
+          saveSettings(loadedSettings);
+        }
+
+        const linksQuery = query(
+          collection(db, 'links'),
+          where('ownerId', '==', uid),
+          limit(500)
+        );
+        const linksSnap = await getDocs(linksQuery);
+        if (cancelled) return;
+
+        if (!settingsSnap.exists()) {
+          // Inisialisasi satu kali saat database masih kosong
+          const localSeedLinks = loadLinks();
+          const seedLinks = (localSeedLinks.length > 0 ? localSeedLinks : INITIAL_LINKS).slice(0, 10);
+          const seedSettings = loadSettings();
+          const batch = writeBatch(db);
+
+          batch.set(doc(db, 'settings', 'domain'), {
+            ...sanitizeDomainSettingsDoc(seedSettings, uid),
+            updatedAt: serverTimestamp(),
+          });
+
+          for (const item of seedLinks) {
+            const cleanDoc = sanitizeShortLinkDoc(item, uid);
+            batch.set(doc(db, 'links', cleanDoc.id), {
+              ...cleanDoc,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+
+            const fullPath = getFullSlugPath(seedSettings, cleanDoc.slug);
+            if (fullPath) {
+              batch.set(doc(db, 'redirects', slugToRedirectDocId(fullPath)), {
+                linkId: cleanDoc.id,
+                fullPath,
+                targetUrl: cleanDoc.targetUrl,
+                title: cleanDoc.title,
+                delaySeconds: cleanDoc.delaySeconds,
+                active: cleanDoc.active,
+                ownerId: uid,
+                updatedAt: serverTimestamp(),
+              });
+            }
+          }
+
+          await batch.commit();
+          if (cancelled) return;
+          setSettings(seedSettings);
+          setLinks(seedLinks);
+          saveSettings(seedSettings);
+          saveLinks(seedLinks);
+        } else {
+          const fetchedLinks: ShortLinkItem[] = linksSnap.docs.map((d) => {
+            const data = d.data();
+            return {
+              id: d.id,
+              slug: String(data.slug || ''),
+              baseUrl: String(data.baseUrl || ''),
+              targetUrl: String(data.targetUrl || ''),
+              title: String(data.title || ''),
+              description: String(data.description || ''),
+              platform: data.platform || 'custom',
+              category: String(data.category || 'Umum'),
+              delaySeconds: Number(data.delaySeconds) || 0,
+              active: Boolean(data.active),
+              utmSource: String(data.utmSource || ''),
+              utmMedium: String(data.utmMedium || ''),
+              utmCampaign: String(data.utmCampaign || ''),
+              shopeeSubId: String(data.shopeeSubId || ''),
+              createdAt: timestampToIso(data.createdAt),
+              updatedAt: timestampToIso(data.updatedAt),
+            };
+          });
+          fetchedLinks.sort(
+            (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+          );
+          setLinks(fetchedLinks);
+          saveLinks(fetchedLinks);
+        }
+      } catch (err) {
+        handleFirestoreError(err, OperationType.LIST, 'links');
+      } finally {
+        if (!cancelled) {
+          setWorkspaceLoading(false);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [authReady, isOwnerAuthenticated, user]);
+
+  const handleLogout = useCallback(async () => {
+    setEditingLink(null);
+    setQrLink(null);
+    setMobileMenuOpen(false);
+    setActiveView('links');
+    await signOut(auth);
+  }, []);
+
+  const showNotice = (msg: string) => {
+    setNotice(msg);
+    setTimeout(() => {
+      setNotice((curr) => (curr === msg ? null : curr));
+    }, 2800);
+  };
+
+  const domainDisplay = useMemo(
+    () => sanitizeDomain(settings.baseDomain).replace(/^https?:\/\//, ''),
+    [settings.baseDomain]
+  );
+
+  const stats = useMemo(() => {
+    const activeCount = links.filter((l) => l.active).length;
+    const generalCount = links.filter((l) => l.platform === 'custom').length;
+    const marketplaceCount = links.length - generalCount;
+    return {
+      total: links.length,
+      active: activeCount,
+      general: generalCount,
+      marketplace: marketplaceCount,
+    };
+  }, [links]);
+
+  const existingSlugs = useMemo(() => links.map((l) => l.slug), [links]);
+
+  const handleSaveLink = async (
+    payload: Omit<ShortLinkItem, 'id' | 'createdAt' | 'updatedAt'>,
+    editingId?: string
+  ) => {
+    if (!user) return;
+    const uid = user.uid;
+    const now = new Date().toISOString();
+
+    if (editingId) {
+      const existingItem = links.find((l) => l.id === editingId);
+      const updatedItem: ShortLinkItem = {
+        ...(existingItem || { id: editingId, createdAt: now }),
+        ...payload,
+        id: editingId,
+        updatedAt: now,
+      };
+      const cleanDoc = sanitizeShortLinkDoc(updatedItem, uid);
+
+      try {
+        const batch = writeBatch(db);
+        batch.update(doc(db, 'links', editingId), {
+          slug: cleanDoc.slug,
+          baseUrl: cleanDoc.baseUrl,
+          targetUrl: cleanDoc.targetUrl,
+          title: cleanDoc.title,
+          description: cleanDoc.description,
+          platform: cleanDoc.platform,
+          category: cleanDoc.category,
+          delaySeconds: cleanDoc.delaySeconds,
+          active: cleanDoc.active,
+          utmSource: cleanDoc.utmSource,
+          utmMedium: cleanDoc.utmMedium,
+          utmCampaign: cleanDoc.utmCampaign,
+          shopeeSubId: cleanDoc.shopeeSubId,
+          updatedAt: serverTimestamp(),
+        });
+
+        const oldFullPath = existingItem ? getFullSlugPath(settings, existingItem.slug) : '';
+        const newFullPath = getFullSlugPath(settings, cleanDoc.slug);
+        if (oldFullPath && oldFullPath !== newFullPath) {
+          batch.delete(doc(db, 'redirects', slugToRedirectDocId(oldFullPath)));
+        }
+        if (newFullPath) {
+          batch.set(doc(db, 'redirects', slugToRedirectDocId(newFullPath)), {
+            linkId: editingId,
+            fullPath: newFullPath,
+            targetUrl: cleanDoc.targetUrl,
+            title: cleanDoc.title,
+            delaySeconds: cleanDoc.delaySeconds,
+            active: cleanDoc.active,
+            ownerId: uid,
+            updatedAt: serverTimestamp(),
+          });
+        }
+        await batch.commit();
+      } catch (err) {
+        handleFirestoreError(err, OperationType.UPDATE, `links/${editingId}`);
+      }
+
+      const nextLinks = links.map((item) => (item.id === editingId ? updatedItem : item));
+      setLinks(nextLinks);
+      saveLinks(nextLinks);
+      setEditingLink(null);
+      showNotice(`Short link /${cleanDoc.slug} berhasil diperbarui.`);
+    } else {
+      const newId = `lnk-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const newItem: ShortLinkItem = {
+        ...payload,
+        id: newId,
+        createdAt: now,
+        updatedAt: now,
+      };
+      const cleanDoc = sanitizeShortLinkDoc(newItem, uid);
+
+      try {
+        const batch = writeBatch(db);
+        batch.set(doc(db, 'links', cleanDoc.id), {
+          ...cleanDoc,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        const fullPath = getFullSlugPath(settings, cleanDoc.slug);
+        if (fullPath) {
+          batch.set(doc(db, 'redirects', slugToRedirectDocId(fullPath)), {
+            linkId: cleanDoc.id,
+            fullPath,
+            targetUrl: cleanDoc.targetUrl,
+            title: cleanDoc.title,
+            delaySeconds: cleanDoc.delaySeconds,
+            active: cleanDoc.active,
+            ownerId: uid,
+            updatedAt: serverTimestamp(),
+          });
+        }
+        await batch.commit();
+      } catch (err) {
+        handleFirestoreError(err, OperationType.CREATE, `links/${cleanDoc.id}`);
+      }
+
+      const nextLinks = [newItem, ...links];
+      setLinks(nextLinks);
+      saveLinks(nextLinks);
+      showNotice(`Short link ${domainDisplay}/${cleanDoc.slug} berhasil dibuat.`);
+    }
+  };
+
+  const handleSaveBatch = async (items: NewShortLinkPayload[]) => {
+    if (!user || items.length === 0) return;
+    const uid = user.uid;
+    const now = new Date().toISOString();
+    const newItems: ShortLinkItem[] = items.map((payload, idx) => ({
+      ...payload,
+      id: `lnk-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+      createdAt: now,
+      updatedAt: now,
+    }));
+
+    try {
+      // Firestore batch max 500 writes; 2 writes per item -> chunk size 200 items
+      for (let i = 0; i < newItems.length; i += 200) {
+        const chunk = newItems.slice(i, i + 200);
+        const batch = writeBatch(db);
+        for (const item of chunk) {
+          const cleanDoc = sanitizeShortLinkDoc(item, uid);
+          batch.set(doc(db, 'links', cleanDoc.id), {
+            ...cleanDoc,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          const fullPath = getFullSlugPath(settings, cleanDoc.slug);
+          if (fullPath) {
+            batch.set(doc(db, 'redirects', slugToRedirectDocId(fullPath)), {
+              linkId: cleanDoc.id,
+              fullPath,
+              targetUrl: cleanDoc.targetUrl,
+              title: cleanDoc.title,
+              delaySeconds: cleanDoc.delaySeconds,
+              active: cleanDoc.active,
+              ownerId: uid,
+              updatedAt: serverTimestamp(),
+            });
+          }
+        }
+        await batch.commit();
+      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, 'links');
+    }
+
+    const nextLinks = [...newItems, ...links];
+    setLinks(nextLinks);
+    saveLinks(nextLinks);
+    showNotice(`${newItems.length} short link ${domainDisplay} berhasil dibuat sekaligus.`);
+  };
+
+  const handleDeleteLink = async (id: string) => {
+    if (!user) return;
+    const target = links.find((l) => l.id === id);
+
+    try {
+      const batch = writeBatch(db);
+      batch.delete(doc(db, 'links', id));
+      if (target) {
+        const fullPath = getFullSlugPath(settings, target.slug);
+        if (fullPath) {
+          batch.delete(doc(db, 'redirects', slugToRedirectDocId(fullPath)));
+        }
+      }
+      await batch.commit();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `links/${id}`);
+    }
+
+    const nextLinks = links.filter((item) => item.id !== id);
+    setLinks(nextLinks);
+    saveLinks(nextLinks);
+    if (editingLink?.id === id) {
+      setEditingLink(null);
+    }
+    if (target) {
+      showNotice(`Short link /${target.slug} dihapus.`);
+    }
+  };
+
+  const handleToggleActive = async (id: string) => {
+    if (!user) return;
+    const target = links.find((l) => l.id === id);
+    if (!target) return;
+    const nextActive = !target.active;
+
+    try {
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'links', id), {
+        active: nextActive,
+        updatedAt: serverTimestamp(),
+      });
+      const fullPath = getFullSlugPath(settings, target.slug);
+      if (fullPath) {
+        const cleanDoc = sanitizeShortLinkDoc({ ...target, active: nextActive }, user.uid);
+        batch.set(doc(db, 'redirects', slugToRedirectDocId(fullPath)), {
+          linkId: cleanDoc.id,
+          fullPath,
+          targetUrl: cleanDoc.targetUrl,
+          title: cleanDoc.title,
+          delaySeconds: cleanDoc.delaySeconds,
+          active: nextActive,
+          ownerId: user.uid,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `links/${id}`);
+    }
+
+    const nextLinks = links.map((item) =>
+      item.id === id
+        ? { ...item, active: nextActive, updatedAt: new Date().toISOString() }
+        : item
+    );
+    setLinks(nextLinks);
+    saveLinks(nextLinks);
+  };
+
+  const handleImportLinks = async (imported: ShortLinkItem[]) => {
+    if (!user || imported.length === 0) return;
+    const uid = user.uid;
+    const bySlug = new Map<string, ShortLinkItem>();
+    for (const item of links) {
+      bySlug.set(item.slug, item);
+    }
+    const mergedToSave: ShortLinkItem[] = [];
+    for (const item of imported) {
+      const existing = bySlug.get(item.slug);
+      const nextItem: ShortLinkItem = existing
+        ? { ...item, id: existing.id, createdAt: existing.createdAt }
+        : item;
+      bySlug.set(item.slug, nextItem);
+      mergedToSave.push(nextItem);
+    }
+
+    try {
+      for (let i = 0; i < mergedToSave.length; i += 200) {
+        const chunk = mergedToSave.slice(i, i + 200);
+        const batch = writeBatch(db);
+        for (const item of chunk) {
+          const cleanDoc = sanitizeShortLinkDoc(item, uid);
+          const existed = links.some((l) => l.id === cleanDoc.id);
+          if (existed) {
+            batch.update(doc(db, 'links', cleanDoc.id), {
+              slug: cleanDoc.slug,
+              baseUrl: cleanDoc.baseUrl,
+              targetUrl: cleanDoc.targetUrl,
+              title: cleanDoc.title,
+              description: cleanDoc.description,
+              platform: cleanDoc.platform,
+              category: cleanDoc.category,
+              delaySeconds: cleanDoc.delaySeconds,
+              active: cleanDoc.active,
+              utmSource: cleanDoc.utmSource,
+              utmMedium: cleanDoc.utmMedium,
+              utmCampaign: cleanDoc.utmCampaign,
+              shopeeSubId: cleanDoc.shopeeSubId,
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            batch.set(doc(db, 'links', cleanDoc.id), {
+              ...cleanDoc,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+          const fullPath = getFullSlugPath(settings, cleanDoc.slug);
+          if (fullPath) {
+            batch.set(doc(db, 'redirects', slugToRedirectDocId(fullPath)), {
+              linkId: cleanDoc.id,
+              fullPath,
+              targetUrl: cleanDoc.targetUrl,
+              title: cleanDoc.title,
+              delaySeconds: cleanDoc.delaySeconds,
+              active: cleanDoc.active,
+              ownerId: uid,
+              updatedAt: serverTimestamp(),
+            });
+          }
+        }
+        await batch.commit();
+      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, 'links');
+    }
+
+    const nextLinks = Array.from(bySlug.values());
+    setLinks(nextLinks);
+    saveLinks(nextLinks);
+    showNotice(`${imported.length} tautan berhasil digabungkan ke database.`);
+  };
+
+  const handleSaveSettings = async (next: DomainSettings) => {
+    if (!user) return;
+    const uid = user.uid;
+    const prefixChanged = next.pathPrefix !== settings.pathPrefix;
+
+    try {
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'settings', 'domain'), {
+        ...sanitizeDomainSettingsDoc(next, uid),
+        updatedAt: serverTimestamp(),
+      });
+
+      if (prefixChanged) {
+        for (const item of links.slice(0, 200)) {
+          const oldPath = getFullSlugPath(settings, item.slug);
+          const newPath = getFullSlugPath(next, item.slug);
+          if (oldPath && oldPath !== newPath) {
+            batch.delete(doc(db, 'redirects', slugToRedirectDocId(oldPath)));
+          }
+          if (newPath) {
+            const cleanDoc = sanitizeShortLinkDoc(item, uid);
+            batch.set(doc(db, 'redirects', slugToRedirectDocId(newPath)), {
+              linkId: cleanDoc.id,
+              fullPath: newPath,
+              targetUrl: cleanDoc.targetUrl,
+              title: cleanDoc.title,
+              delaySeconds: cleanDoc.delaySeconds,
+              active: cleanDoc.active,
+              ownerId: uid,
+              updatedAt: serverTimestamp(),
+            });
+          }
+        }
+      }
+
+      await batch.commit();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, 'settings/domain');
+    }
+
+    setSettings(next);
+    saveSettings(next);
+    showNotice('Pengaturan domain berhasil disimpan.');
+  };
+
+  const handleResetSampleData = async () => {
+    if (!user) return;
+    const uid = user.uid;
+
+    try {
+      const batch = writeBatch(db);
+      for (const existingItem of links) {
+        batch.delete(doc(db, 'links', existingItem.id));
+        const oldPath = getFullSlugPath(settings, existingItem.slug);
+        if (oldPath) {
+          batch.delete(doc(db, 'redirects', slugToRedirectDocId(oldPath)));
+        }
+      }
+      batch.set(doc(db, 'settings', 'domain'), {
+        ...sanitizeDomainSettingsDoc(DEFAULT_SETTINGS, uid),
+        updatedAt: serverTimestamp(),
+      });
+      for (const sample of INITIAL_LINKS) {
+        const cleanDoc = sanitizeShortLinkDoc(sample, uid);
+        batch.set(doc(db, 'links', cleanDoc.id), {
+          ...cleanDoc,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        const newPath = getFullSlugPath(DEFAULT_SETTINGS, cleanDoc.slug);
+        if (newPath) {
+          batch.set(doc(db, 'redirects', slugToRedirectDocId(newPath)), {
+            linkId: cleanDoc.id,
+            fullPath: newPath,
+            targetUrl: cleanDoc.targetUrl,
+            title: cleanDoc.title,
+            delaySeconds: cleanDoc.delaySeconds,
+            active: cleanDoc.active,
+            ownerId: uid,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+      await batch.commit();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, 'links');
+    }
+
+    setLinks(INITIAL_LINKS);
+    setSettings(DEFAULT_SETTINGS);
+    saveLinks(INITIAL_LINKS);
+    saveSettings(DEFAULT_SETTINGS);
+    setEditingLink(null);
+    showNotice('Data contoh awal dan pengaturan domain dipulihkan.');
+  };
+
+  const handleQuickExportZip = async () => {
+    setIsExporting(true);
+    try {
+      const blob = await exportGitHubPagesZip(links, settings);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      const cleanHost = domainDisplay.replace(/[^a-z0-9.-]/gi, '-');
+      a.download = `${cleanHost}-shortlinks.zip`;
+      a.click();
+      URL.revokeObjectURL(url);
+      showNotice(`Paket ZIP untuk ${domainDisplay} berhasil diunduh.`);
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
+  // Tampilkan layar redirect cepat jika pengunjung membuka URL ?go=slug
+  if (queryRedirectSlug && queryRedirectStatus !== 'idle') {
+    return (
+      <div className="min-h-screen bg-slate-50 text-slate-900 flex items-center justify-center p-4">
+        <div className="w-full max-w-md bg-white border border-slate-200 rounded-xl p-6 space-y-3">
+          <div className="text-xs font-mono text-slate-500">{domainDisplay}</div>
+          <h1 className="text-lg font-semibold text-slate-900">
+            {queryRedirectStatus === 'loading'
+              ? 'Mengalihkan ke halaman tujuan...'
+              : 'Short link tidak ditemukan'}
+          </h1>
+          <p className="text-xs text-slate-600 leading-relaxed">
+            {queryRedirectStatus === 'loading'
+              ? `Memeriksa tujuan untuk /${queryRedirectSlug}.`
+              : `Tautan /${queryRedirectSlug} belum terdaftar atau sedang dinonaktifkan.`}
+          </p>
+          {queryRedirectStatus === 'not-found' && (
+            <a
+              href="/"
+              className="inline-flex items-center px-4 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800"
+            >
+              Kembali ke Beranda
+            </a>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  if (!authReady || !isOwnerAuthenticated) {
+    return <AuthGate authReady={authReady} user={user} domainDisplay={domainDisplay} />;
+  }
+
+  return (
+    <div className="min-h-screen flex bg-slate-50 text-slate-900">
+      <Sidebar
+        activeView={activeView}
+        onSelectView={setActiveView}
+        totalLinks={stats.total}
+        activeCount={stats.active}
+        domainDisplay={domainDisplay}
+        mobileOpen={mobileMenuOpen}
+        onCloseMobile={() => setMobileMenuOpen(false)}
+        onLogout={handleLogout}
+      />
+
+      <div className="flex-1 min-w-0 flex flex-col">
+        <header className="sticky top-0 z-30 bg-white border-b border-slate-200 px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              aria-label="Buka menu navigasi"
+              className="lg:hidden p-2 -ml-2 rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+
+            <div className="flex items-center gap-2 text-sm min-w-0">
+              <span className="font-mono text-slate-500 hidden sm:inline truncate">
+                {domainDisplay}
+              </span>
+              <span className="text-slate-300 hidden sm:inline" aria-hidden="true">
+                /
+              </span>
+              <h1 className="font-semibold text-slate-900 truncate">
+                {VIEW_TITLES[activeView]}
+              </h1>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleQuickExportZip}
+            disabled={isExporting}
+            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
+          >
+            <FolderArchive className="w-3.5 h-3.5" />
+            <span>{isExporting ? 'Menyiapkan...' : 'Unduh Paket ZIP'}</span>
+          </button>
+        </header>
+
+        <main className="flex-1 px-4 sm:px-6 lg:px-8 py-6 max-w-[1200px] w-full mx-auto space-y-6">
+          {notice && (
+            <div
+              role="status"
+              className="bg-slate-900 text-white text-xs font-medium px-4 py-2.5 rounded-lg flex items-center justify-between gap-4"
+            >
+              <span>{notice}</span>
+              <button
+                type="button"
+                onClick={() => setNotice(null)}
+                className="text-slate-300 hover:text-white text-xs"
+              >
+                Tutup
+              </button>
+            </div>
+          )}
+
+          {workspaceLoading && (
+            <div className="bg-white border border-slate-200 rounded-xl px-4 py-3 text-xs text-slate-500">
+              Menyinkronkan daftar short link dari database cloud...
+            </div>
+          )}
+
+          {activeView === 'links' && (
+            <>
+              <div className="bg-white border border-slate-200 rounded-xl grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 lg:divide-x divide-slate-200">
+                <div className="p-4 sm:px-5">
+                  <div className="text-xs text-slate-500">Total Short Link</div>
+                  <div className="text-xl font-semibold font-mono tabular-nums text-slate-900 mt-1">
+                    {stats.total}
+                  </div>
+                </div>
+                <div className="p-4 sm:px-5">
+                  <div className="text-xs text-slate-500">Status Aktif</div>
+                  <div className="text-xl font-semibold font-mono tabular-nums text-emerald-700 mt-1">
+                    {stats.active}
+                  </div>
+                </div>
+                <div className="p-4 sm:px-5">
+                  <div className="text-xs text-slate-500">Website & URL Umum</div>
+                  <div className="text-xl font-semibold font-mono tabular-nums text-orange-600 mt-1">
+                    {stats.general}
+                  </div>
+                </div>
+                <div className="p-4 sm:px-5">
+                  <div className="text-xs text-slate-500">E-Commerce / Lainnya</div>
+                  <div className="text-xl font-semibold font-mono tabular-nums text-slate-900 mt-1">
+                    {stats.marketplace}
+                  </div>
+                </div>
+              </div>
+
+              <LinkComposer
+                settings={settings}
+                existingSlugs={existingSlugs}
+                editingLink={editingLink}
+                onSave={handleSaveLink}
+                onSaveBatch={handleSaveBatch}
+                onCancelEdit={() => setEditingLink(null)}
+              />
+
+              <LinkTable
+                links={links}
+                settings={settings}
+                onEdit={(item) => {
+                  setEditingLink(item);
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                }}
+                onDelete={handleDeleteLink}
+                onToggleActive={handleToggleActive}
+                onOpenQr={(item) => setQrLink(item)}
+                onTestRedirect={(item) => {
+                  setPreviewLinkId(item.id);
+                  setActiveView('preview');
+                }}
+              />
+            </>
+          )}
+
+          {activeView === 'export' && (
+            <ExportView
+              links={links}
+              settings={settings}
+              onImportLinks={handleImportLinks}
+            />
+          )}
+
+          {activeView === 'preview' && (
+            <PreviewRedirectView
+              links={links}
+              settings={settings}
+              selectedLinkId={previewLinkId}
+              onSelectLink={(id) => setPreviewLinkId(id)}
+            />
+          )}
+
+          {activeView === 'settings' && (
+            <SettingsView
+              settings={settings}
+              userEmail={user?.email || OWNER_EMAIL}
+              onSaveSettings={handleSaveSettings}
+              onResetSampleData={handleResetSampleData}
+              onLogout={handleLogout}
+            />
+          )}
+        </main>
+      </div>
+
+      <QrModal link={qrLink} settings={settings} onClose={() => setQrLink(null)} />
+    </div>
+  );
+}
