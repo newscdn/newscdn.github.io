@@ -21,7 +21,11 @@ import { PreviewRedirectView } from './components/PreviewRedirectView';
 import { QrModal } from './components/QrModal';
 import { SettingsView } from './components/SettingsView';
 import { Sidebar } from './components/Sidebar';
-import { DEFAULT_SETTINGS, INITIAL_LINKS } from './data/defaultData';
+import {
+  DEFAULT_FALLBACK_REDIRECT_URL,
+  DEFAULT_SETTINGS,
+  INITIAL_LINKS,
+} from './data/defaultData';
 import {
   OperationType,
   auth,
@@ -126,8 +130,19 @@ export default function App() {
         // Abaikan jika links.json tidak ada
       }
 
-      if (!cancelled) {
-        setQueryRedirectStatus('not-found');
+      try {
+        const configSnap = await getDoc(doc(db, 'publicConfig', 'site'));
+        if (cancelled) return;
+        const configured = configSnap.exists() ? configSnap.data()?.fallbackUrl : '';
+        const target =
+          typeof configured === 'string' && /^https?:\/\//i.test(configured.trim())
+            ? configured.trim()
+            : DEFAULT_FALLBACK_REDIRECT_URL;
+        window.location.replace(target);
+        return;
+      } catch {
+        window.location.replace(DEFAULT_FALLBACK_REDIRECT_URL);
+        return;
       }
     })();
 
@@ -173,7 +188,7 @@ export default function App() {
             baseDomain: raw.baseDomain ?? DEFAULT_SETTINGS.baseDomain,
             pathPrefix: raw.pathPrefix ?? DEFAULT_SETTINGS.pathPrefix,
             preferredMode: raw.preferredMode ?? DEFAULT_SETTINGS.preferredMode,
-            rootFallbackUrl: raw.rootFallbackUrl ?? DEFAULT_SETTINGS.rootFallbackUrl,
+            rootFallbackUrl: raw.rootFallbackUrl || DEFAULT_FALLBACK_REDIRECT_URL,
             brandName: raw.brandName ?? DEFAULT_SETTINGS.brandName,
             defaultDelaySeconds: Number(raw.defaultDelaySeconds ?? DEFAULT_SETTINGS.defaultDelaySeconds),
             defaultSlugSuffix: raw.defaultSlugSuffix ?? DEFAULT_SETTINGS.defaultSlugSuffix,
@@ -198,8 +213,14 @@ export default function App() {
           const seedSettings = loadSettings();
           const batch = writeBatch(db);
 
+          const cleanSettingsDoc = sanitizeDomainSettingsDoc(seedSettings, uid);
           batch.set(doc(db, 'settings', 'domain'), {
-            ...sanitizeDomainSettingsDoc(seedSettings, uid),
+            ...cleanSettingsDoc,
+            updatedAt: serverTimestamp(),
+          });
+          batch.set(doc(db, 'publicConfig', 'site'), {
+            fallbackUrl: cleanSettingsDoc.rootFallbackUrl || DEFAULT_FALLBACK_REDIRECT_URL,
+            ownerId: uid,
             updatedAt: serverTimestamp(),
           });
 
@@ -613,8 +634,14 @@ export default function App() {
 
     try {
       const batch = writeBatch(db);
+      const cleanSettingsDoc = sanitizeDomainSettingsDoc(next, uid);
       batch.set(doc(db, 'settings', 'domain'), {
-        ...sanitizeDomainSettingsDoc(next, uid),
+        ...cleanSettingsDoc,
+        updatedAt: serverTimestamp(),
+      });
+      batch.set(doc(db, 'publicConfig', 'site'), {
+        fallbackUrl: cleanSettingsDoc.rootFallbackUrl,
+        ownerId: uid,
         updatedAt: serverTimestamp(),
       });
 
@@ -664,8 +691,14 @@ export default function App() {
           batch.delete(doc(db, 'redirects', slugToRedirectDocId(oldPath)));
         }
       }
+      const cleanDefaultSettings = sanitizeDomainSettingsDoc(DEFAULT_SETTINGS, uid);
       batch.set(doc(db, 'settings', 'domain'), {
-        ...sanitizeDomainSettingsDoc(DEFAULT_SETTINGS, uid),
+        ...cleanDefaultSettings,
+        updatedAt: serverTimestamp(),
+      });
+      batch.set(doc(db, 'publicConfig', 'site'), {
+        fallbackUrl: cleanDefaultSettings.rootFallbackUrl,
+        ownerId: uid,
         updatedAt: serverTimestamp(),
       });
       for (const sample of INITIAL_LINKS) {
