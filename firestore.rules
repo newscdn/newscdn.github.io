@@ -129,6 +129,15 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    // Validation Blueprint: PublicSiteConfig (zero PII)
+    function isValidPublicSiteConfig(data) {
+      return data.keys().hasAll(['fallbackUrl', 'ownerId', 'updatedAt'])
+        && data.keys().hasOnly(['fallbackUrl', 'ownerId', 'updatedAt'])
+        && isValidOptionalHttpUrl(data.fallbackUrl)
+        && data.ownerId is string && isValidId(data.ownerId) && data.ownerId == request.auth.uid
+        && data.updatedAt is timestamp;
+    }
+
     // Owner-only Short Links Collection
     match /links/{linkId} {
       allow get: if isValidId(linkId) && isOwner() && existing().ownerId == request.auth.uid;
@@ -205,6 +214,25 @@ service cloud.firestore {
           incoming().diff(existing()).affectedKeys().hasOnly(['active', 'updatedAt'])
         );
       allow delete: if isValidId(redirectId) && isOwner() && existing().ownerId == request.auth.uid;
+    }
+
+    // Public single-document fallback redirect URL (no list allowed)
+    match /publicConfig/{configId} {
+      allow get: if isValidId(configId) && configId == 'site';
+      allow list: if false;
+      allow create: if isOwner()
+        && isValidId(configId)
+        && configId == 'site'
+        && isValidPublicSiteConfig(incoming())
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner()
+        && isValidId(configId)
+        && configId == 'site'
+        && isValidPublicSiteConfig(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['fallbackUrl', 'updatedAt']);
+      allow delete: if false;
     }
   }
 }
