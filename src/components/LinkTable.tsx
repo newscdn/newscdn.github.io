@@ -12,7 +12,13 @@ import {
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { DomainSettings, PlatformType, ShortLinkItem } from '../types/shortlink';
-import { buildShortUrl, formatIndonesianDate, platformLabel } from '../utils/urlHelpers';
+import {
+  buildShortUrl,
+  formatIndonesianDate,
+  getLinkDomain,
+  normalizeDomainList,
+  platformLabel,
+} from '../utils/urlHelpers';
 
 interface LinkTableProps {
   links: ShortLinkItem[];
@@ -46,9 +52,15 @@ export function LinkTable({
 }: LinkTableProps) {
   const [search, setSearch] = useState('');
   const [platformFilter, setPlatformFilter] = useState<PlatformFilter>('all');
+  const [domainFilter, setDomainFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [copiedAll, setCopiedAll] = useState(false);
+
+  const domainOptions = useMemo(
+    () => normalizeDomainList(settings.domains, settings.baseDomain),
+    [settings.domains, settings.baseDomain]
+  );
 
   const filteredLinks = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -61,6 +73,10 @@ export function LinkTable({
         return false;
       }
 
+      if (domainFilter !== 'all' && getLinkDomain(item, settings) !== domainFilter) {
+        return false;
+      }
+
       if (statusFilter === 'active' && !item.active) return false;
       if (statusFilter === 'inactive' && item.active) return false;
 
@@ -69,13 +85,14 @@ export function LinkTable({
         item.slug.toLowerCase().includes(q) ||
         item.title.toLowerCase().includes(q) ||
         item.targetUrl.toLowerCase().includes(q) ||
-        item.category.toLowerCase().includes(q)
+        item.category.toLowerCase().includes(q) ||
+        getLinkDomain(item, settings).toLowerCase().includes(q)
       );
     });
-  }, [links, search, platformFilter, statusFilter]);
+  }, [links, search, platformFilter, domainFilter, statusFilter, settings]);
 
   const handleCopy = async (item: ShortLinkItem) => {
-    const shortUrl = buildShortUrl(settings, item.slug);
+    const shortUrl = buildShortUrl(settings, item.slug, undefined, item.linkDomain);
     try {
       await navigator.clipboard.writeText(shortUrl);
       setCopiedId(item.id);
@@ -88,7 +105,7 @@ export function LinkTable({
   const handleCopyAllVisible = async () => {
     if (filteredLinks.length === 0) return;
     const allShortUrls = filteredLinks
-      .map((item) => buildShortUrl(settings, item.slug))
+      .map((item) => buildShortUrl(settings, item.slug, undefined, item.linkDomain))
       .join('\n');
     try {
       await navigator.clipboard.writeText(allShortUrls);
@@ -131,6 +148,20 @@ export function LinkTable({
               className="w-full h-9 pl-9 pr-3 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-orange-600"
             />
           </div>
+
+          <select
+            aria-label="Filter domain short link"
+            value={domainFilter}
+            onChange={(e) => setDomainFilter(e.target.value)}
+            className="h-9 px-2.5 font-mono text-xs bg-white border border-slate-300 rounded-lg text-slate-700 focus:outline-none focus:border-orange-600"
+          >
+            <option value="all">Semua Domain</option>
+            {domainOptions.map((d) => (
+              <option key={d} value={d}>
+                {d.replace(/^https?:\/\//, '')}
+              </option>
+            ))}
+          </select>
 
           <select
             aria-label="Filter status tautan"
@@ -181,7 +212,7 @@ export function LinkTable({
       ) : (
         <div className="divide-y divide-slate-200">
           {filteredLinks.map((item) => {
-            const shortUrl = buildShortUrl(settings, item.slug);
+            const shortUrl = buildShortUrl(settings, item.slug, undefined, item.linkDomain);
             const shortDisplay = shortUrl.replace(/^https?:\/\//, '');
             const isCopied = copiedId === item.id;
 
