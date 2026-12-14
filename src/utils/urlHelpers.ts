@@ -215,6 +215,31 @@ export function buildFinalTargetUrl(
   }
 }
 
+export function normalizeDomainList(
+  domains: string[] | undefined,
+  baseDomain: string
+): string[] {
+  const cleanBase = sanitizeDomain(baseDomain);
+  const seen = new Set<string>();
+  const result: string[] = [];
+
+  for (const d of [cleanBase, ...(domains || [])]) {
+    const cleaned = sanitizeDomain(d);
+    if (!seen.has(cleaned)) {
+      seen.add(cleaned);
+      result.push(cleaned);
+    }
+  }
+  return result.slice(0, 25);
+}
+
+export function getLinkDomain(
+  link: { linkDomain?: string } | null | undefined,
+  settings: DomainSettings
+): string {
+  return sanitizeDomain(link?.linkDomain || settings.baseDomain);
+}
+
 export function getFullSlugPath(settings: DomainSettings, slug: string): string {
   const cleanSlug = sanitizeSlug(slug);
   const cleanPrefix = sanitizeSlug(settings.pathPrefix);
@@ -225,9 +250,10 @@ export function getFullSlugPath(settings: DomainSettings, slug: string): string 
 export function buildShortUrl(
   settings: DomainSettings,
   slug: string,
-  modeOverride?: RedirectMode
+  modeOverride?: RedirectMode,
+  domainOverride?: string
 ): string {
-  const domain = sanitizeDomain(settings.baseDomain);
+  const domain = sanitizeDomain(domainOverride || settings.baseDomain);
   const mode = modeOverride ?? settings.preferredMode;
   const fullPath = getFullSlugPath(settings, slug);
   if (!fullPath) return domain;
