@@ -23,9 +23,9 @@ import { SettingsView } from './components/SettingsView';
 import { Sidebar } from './components/Sidebar';
 import { DEFAULT_SETTINGS, INITIAL_LINKS } from './data/defaultData';
 import {
-  OWNER_EMAIL,
   OperationType,
   auth,
+  checkIsOwnerAccount,
   db,
   handleFirestoreError,
   sanitizeDomainSettingsDoc,
@@ -70,6 +70,7 @@ export default function App() {
 
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
+  const [isOwnerAuthenticated, setIsOwnerAuthenticated] = useState(false);
   const [workspaceLoading, setWorkspaceLoading] = useState(false);
 
   const [links, setLinks] = useState<ShortLinkItem[]>(() => loadLinks());
@@ -137,16 +138,19 @@ export default function App() {
 
   // Pantau status autentikasi Firebase
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, (nextUser) => {
+    let active = true;
+    const unsubscribe = onAuthStateChanged(auth, async (nextUser) => {
+      const ownerOk = await checkIsOwnerAccount(nextUser);
+      if (!active) return;
       setUser(nextUser);
+      setIsOwnerAuthenticated(ownerOk);
       setAuthReady(true);
     });
-    return unsubscribe;
+    return () => {
+      active = false;
+      unsubscribe();
+    };
   }, []);
-
-  const isOwnerAuthenticated = Boolean(
-    user && user.emailVerified && user.email?.toLowerCase() === OWNER_EMAIL.toLowerCase()
-  );
 
   // Muat pengaturan dan daftar short link dari Firestore saat pemilik terautentikasi
   useEffect(() => {
@@ -745,7 +749,14 @@ export default function App() {
   }
 
   if (!authReady || !isOwnerAuthenticated) {
-    return <AuthGate authReady={authReady} user={user} domainDisplay={domainDisplay} />;
+    return (
+      <AuthGate
+        authReady={authReady}
+        user={user}
+        isWrongAccount={Boolean(authReady && user && !isOwnerAuthenticated)}
+        domainDisplay={domainDisplay}
+      />
+    );
   }
 
   return (
@@ -896,7 +907,7 @@ export default function App() {
           {activeView === 'settings' && (
             <SettingsView
               settings={settings}
-              userEmail={user?.email || OWNER_EMAIL}
+              userEmail={user?.email || ''}
               onSaveSettings={handleSaveSettings}
               onResetSampleData={handleResetSampleData}
               onLogout={handleLogout}
