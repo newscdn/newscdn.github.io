@@ -61,13 +61,14 @@ service cloud.firestore {
           'ownerId', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'id', 'slug', 'baseUrl', 'targetUrl', 'title', 'description',
+          'id', 'slug', 'linkDomain', 'baseUrl', 'targetUrl', 'title', 'description',
           'platform', 'category', 'delaySeconds', 'active',
           'utmSource', 'utmMedium', 'utmCampaign', 'shopeeSubId',
           'ownerId', 'createdAt', 'updatedAt'
         ])
         && data.id is string && data.id == linkId && isValidId(data.id)
         && data.slug is string && data.slug.size() >= 1 && data.slug.size() <= 160 && data.slug.matches('^[a-z0-9\\-_/.]+$')
+        && (!('linkDomain' in data) || (data.linkDomain is string && data.linkDomain.size() >= 8 && data.linkDomain.size() <= 255 && data.linkDomain.matches('^https?://.+')))
         && isValidHttpUrl(data.baseUrl)
         && isValidHttpUrl(data.targetUrl)
         && data.title is string && data.title.size() <= 200
@@ -93,11 +94,12 @@ service cloud.firestore {
           'showPublicDirectoryOnRoot', 'ownerId', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'baseDomain', 'pathPrefix', 'preferredMode', 'rootFallbackUrl',
+          'baseDomain', 'domains', 'pathPrefix', 'preferredMode', 'rootFallbackUrl',
           'brandName', 'defaultDelaySeconds', 'defaultSlugSuffix',
           'showPublicDirectoryOnRoot', 'ownerId', 'updatedAt'
         ])
         && data.baseDomain is string && data.baseDomain.size() >= 8 && data.baseDomain.size() <= 255 && data.baseDomain.matches('^https?://.+')
+        && (!('domains' in data) || (data.domains is list && data.domains.size() >= 1 && data.domains.size() <= 25 && data.domains[0] is string && data.domains[0].size() >= 8 && data.domains[0].size() <= 255))
         && data.pathPrefix is string && data.pathPrefix.size() <= 64
         && isValidPreferredMode(data.preferredMode)
         && isValidOptionalHttpUrl(data.rootFallbackUrl)
@@ -155,7 +157,7 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           incoming().diff(existing()).affectedKeys().hasOnly([
-            'slug', 'baseUrl', 'targetUrl', 'title', 'description',
+            'slug', 'linkDomain', 'baseUrl', 'targetUrl', 'title', 'description',
             'platform', 'category', 'delaySeconds', 'active',
             'utmSource', 'utmMedium', 'utmCampaign', 'shopeeSubId',
             'updatedAt'
@@ -181,7 +183,7 @@ service cloud.firestore {
         && incoming().ownerId == existing().ownerId
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly([
-          'baseDomain', 'pathPrefix', 'preferredMode', 'rootFallbackUrl',
+          'baseDomain', 'domains', 'pathPrefix', 'preferredMode', 'rootFallbackUrl',
           'brandName', 'defaultDelaySeconds', 'defaultSlugSuffix',
           'showPublicDirectoryOnRoot', 'updatedAt'
         ]);
