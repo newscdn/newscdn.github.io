@@ -1,7 +1,7 @@
 import { ArrowRight, ExternalLink, Play, RotateCcw } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { DomainSettings, ShortLinkItem } from '../types/shortlink';
-import { buildShortUrl, platformLabel, sanitizeDomain } from '../utils/urlHelpers';
+import { buildShortUrl, getLinkDomain, platformLabel } from '../utils/urlHelpers';
 
 interface PreviewRedirectViewProps {
   links: ShortLinkItem[];
@@ -48,8 +48,9 @@ export function PreviewRedirectView({
     );
   }
 
-  const shortUrl = buildShortUrl(settings, currentLink.slug);
-  const domainHost = sanitizeDomain(settings.baseDomain).replace(/^https?:\/\//, '');
+  const activeDomain = getLinkDomain(currentLink, settings);
+  const shortUrl = buildShortUrl(settings, currentLink.slug, undefined, activeDomain);
+  const domainHost = activeDomain.replace(/^https?:\/\//, '');
 
   const startSimulation = () => {
     const delay = Math.max(0, currentLink.delaySeconds);
@@ -83,7 +84,7 @@ export function PreviewRedirectView({
           >
             {links.map((item) => (
               <option key={item.id} value={item.id}>
-                /{item.slug} — {item.title}
+                {getLinkDomain(item, settings).replace(/^https?:\/\//, '')}/{item.slug} — {item.title}
               </option>
             ))}
           </select>
