@@ -20,7 +20,9 @@ import {
   ensureUniqueSlug,
   extractSlugFromUrl,
   generateRandomSlug,
+  getLinkDomain,
   isValidHttpUrl,
+  normalizeDomainList,
   normalizeSlugSuffix,
   platformLabel,
   sanitizeDomain,
@@ -32,10 +34,11 @@ export type NewShortLinkPayload = Omit<ShortLinkItem, 'id' | 'createdAt' | 'upda
 
 interface LinkComposerProps {
   settings: DomainSettings;
-  existingSlugs: string[];
+  existingLinks: ShortLinkItem[];
   editingLink: ShortLinkItem | null;
   onSave: (item: NewShortLinkPayload, editingId?: string) => void;
   onSaveBatch: (items: NewShortLinkPayload[]) => void;
+  onAddDomain: (domainUrl: string) => Promise<string | null>;
   onCancelEdit: () => void;
 }
 
@@ -84,13 +87,25 @@ function createEmptyRows(count = 5): BatchRow[] {
 
 export function LinkComposer({
   settings,
-  existingSlugs,
+  existingLinks,
   editingLink,
   onSave,
   onSaveBatch,
+  onAddDomain,
   onCancelEdit,
 }: LinkComposerProps) {
   const [mode, setMode] = useState<ComposerMode>('single');
+
+  const domainOptions = useMemo(
+    () => normalizeDomainList(settings.domains, settings.baseDomain),
+    [settings.domains, settings.baseDomain]
+  );
+
+  const [selectedDomain, setSelectedDomain] = useState<string>(() =>
+    sanitizeDomain(settings.baseDomain)
+  );
+  const [addingDomainOpen, setAddingDomainOpen] = useState(false);
+  const [newDomainText, setNewDomainText] = useState('');
 
   const defaultPreset = useMemo(() => {
     const norm = normalizeSlugSuffix(settings.defaultSlugSuffix || '');
@@ -126,14 +141,28 @@ export function LinkComposer({
 
   // Panel hasil cepat untuk salin setelah submit
   const [recentResults, setRecentResults] = useState<
-    Array<{ slug: string; title: string; targetUrl: string }>
+    Array<{ slug: string; linkDomain: string; title: string; targetUrl: string }>
   >([]);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!domainOptions.includes(selectedDomain)) {
+      setSelectedDomain(sanitizeDomain(settings.baseDomain));
+    }
+  }, [domainOptions, selectedDomain, settings.baseDomain]);
+
+  const existingSlugs = useMemo(() => {
+    const cleanSelected = sanitizeDomain(selectedDomain);
+    return existingLinks
+      .filter((l) => getLinkDomain(l, settings) === cleanSelected)
+      .map((l) => l.slug);
+  }, [existingLinks, selectedDomain, settings]);
 
   useEffect(() => {
     if (editingLink) {
       const split = splitSlugAndSuffix(editingLink.slug, PRESET_EXT_LIST);
       setMode('single');
+      setSelectedDomain(getLinkDomain(editingLink, settings));
       setBaseUrl(editingLink.baseUrl);
       setSlug(split.base);
       setSuffixPreset(split.suffixPreset);
@@ -172,7 +201,7 @@ export function LinkComposer({
       setShopeeSubId('');
       setError('');
     }
-  }, [editingLink, settings.defaultDelaySeconds, defaultPreset]);
+  }, [editingLink, settings, defaultPreset]);
 
   const activeSingleSuffix =
     suffixPreset === 'custom' ? normalizeSlugSuffix(customSuffix) : suffixPreset;
@@ -182,9 +211,36 @@ export function LinkComposer({
       ? normalizeSlugSuffix(batchCustomSuffix)
       : batchSuffixPreset;
 
-  const domainHost = sanitizeDomain(settings.baseDomain).replace(/^https?:\/\//, '');
+  const cleanSelectedDomain = sanitizeDomain(selectedDomain);
+  const domainHost = cleanSelectedDomain.replace(/^https?:\/\//, '');
   const prefixSegment = sanitizeSlug(settings.pathPrefix);
   const prefixDisplay = prefixSegment ? `${domainHost}/${prefixSegment}/` : `${domainHost}/`;
+
+  const handleQuickAddDomain = async () => {
+    setError('');
+    const raw = newDomainText.trim();
+    if (!raw) {
+      setError('Masukkan nama domain github.io yang ingin ditambahkan.');
+      return;
+    }
+    const clean = sanitizeDomain(raw);
+    try {
+      const parsed = new URL(clean);
+      if (!parsed.hostname.includes('.')) {
+        setError('Format domain tidak valid (contoh: akun2.github.io).');
+        return;
+      }
+    } catch {
+      setError('Format domain tidak valid (contoh: akun2.github.io).');
+      return;
+    }
+    const added = await onAddDomain(clean);
+    if (added) {
+      setSelectedDomain(added);
+      setNewDomainText('');
+      setAddingDomainOpen(false);
+    }
+  };
 
   const generateBatchSlug = (
     url: string,
@@ -265,8 +321,8 @@ export function LinkComposer({
     ? applySlugSuffix(cleanBaseSlug, activeSingleSuffix)
     : '';
   const previewShortUrl = fullSingleSlug
-    ? buildShortUrl(settings, fullSingleSlug)
-    : `${sanitizeDomain(settings.baseDomain)}/${prefixSegment ? `${prefixSegment}/` : ''}pjxgbq${activeSingleSuffix}`;
+    ? buildShortUrl(settings, fullSingleSlug, undefined, cleanSelectedDomain)
+    : `${cleanSelectedDomain}/${prefixSegment ? `${prefixSegment}/` : ''}pjxgbq${activeSingleSuffix}`;
 
   const computedTargetUrl = isValidHttpUrl(baseUrl)
     ? buildFinalTargetUrl(baseUrl, {
@@ -288,12 +344,16 @@ export function LinkComposer({
 
     const baseOrRandom = cleanBaseSlug || generateRandomSlug(6);
     const finalSlug = applySlugSuffix(baseOrRandom, activeSingleSuffix);
-    const normalizedExisting = existingSlugs.filter(
-      (s) => !editingLink || s !== editingLink.slug
-    );
+    const normalizedExisting = existingLinks
+      .filter(
+        (l) =>
+          getLinkDomain(l, settings) === cleanSelectedDomain &&
+          (!editingLink || l.id !== editingLink.id)
+      )
+      .map((l) => l.slug);
 
     if (normalizedExisting.includes(finalSlug)) {
-      setError(`Slug "${finalSlug}" sudah digunakan. Pilih nama slug lain.`);
+      setError(`Slug "${finalSlug}" sudah digunakan di ${domainHost}. Pilih nama slug lain.`);
       return;
     }
 
@@ -309,6 +369,7 @@ export function LinkComposer({
     onSave(
       {
         slug: finalSlug,
+        linkDomain: cleanSelectedDomain,
         baseUrl: trimmedUrl,
         targetUrl: finalTarget,
         title: finalTitle,
@@ -326,7 +387,14 @@ export function LinkComposer({
     );
 
     if (!editingLink) {
-      setRecentResults([{ slug: finalSlug, title: finalTitle, targetUrl: finalTarget }]);
+      setRecentResults([
+        {
+          slug: finalSlug,
+          linkDomain: cleanSelectedDomain,
+          title: finalTitle,
+          targetUrl: finalTarget,
+        },
+      ]);
       setBaseUrl('');
       setSlug('');
       setTitle('');
@@ -636,6 +704,7 @@ export function LinkComposer({
 
       return {
         slug: finalSlug,
+        linkDomain: cleanSelectedDomain,
         baseUrl: trimmedUrl,
         targetUrl: finalTarget,
         title: finalTitle,
@@ -653,7 +722,12 @@ export function LinkComposer({
 
     onSaveBatch(payloads);
     setRecentResults(
-      payloads.map((p) => ({ slug: p.slug, title: p.title, targetUrl: p.targetUrl }))
+      payloads.map((p) => ({
+        slug: p.slug,
+        linkDomain: p.linkDomain || cleanSelectedDomain,
+        title: p.title,
+        targetUrl: p.targetUrl,
+      }))
     );
     setBatchRows(createEmptyRows(5));
     setBulkPasteText('');
@@ -724,6 +798,76 @@ export function LinkComposer({
             >
               <ListPlus className="w-3.5 h-3.5" />
               <span>Multi Link (Massal)</span>
+            </button>
+          </div>
+        )}
+      </div>
+
+      <div className="bg-slate-50 border border-slate-200 rounded-lg p-3.5 space-y-2.5">
+        <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
+          <div className="flex-1 min-w-0 flex flex-col sm:flex-row sm:items-center gap-2">
+            <label
+              htmlFor="composer-domain-select"
+              className="text-xs font-medium text-slate-700 whitespace-nowrap shrink-0"
+            >
+              Domain Short Link:
+            </label>
+            <select
+              id="composer-domain-select"
+              value={cleanSelectedDomain}
+              onChange={(e) => {
+                setSelectedDomain(e.target.value);
+                setError('');
+              }}
+              className="flex-1 min-w-0 h-9 px-2.5 font-mono text-xs bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:border-orange-600"
+            >
+              {domainOptions.map((d) => (
+                <option key={d} value={d}>
+                  {d.replace(/^https?:\/\//, '')}
+                  {d === sanitizeDomain(settings.baseDomain) ? ' (Default)' : ''}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              setAddingDomainOpen((prev) => !prev);
+              setError('');
+            }}
+            className="h-9 inline-flex items-center justify-center gap-1.5 px-3 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 whitespace-nowrap shrink-0"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>{addingDomainOpen ? 'Tutup' : 'Tambah Domain'}</span>
+          </button>
+        </div>
+
+        {addingDomainOpen && (
+          <div className="flex flex-col sm:flex-row gap-2 pt-2 border-t border-slate-200">
+            <input
+              type="text"
+              aria-label="Nama domain github.io baru"
+              value={newDomainText}
+              onChange={(e) => {
+                setNewDomainText(e.target.value);
+                setError('');
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  handleQuickAddDomain();
+                }
+              }}
+              placeholder="Contoh: akun2.github.io atau https://cdnbaru.github.io"
+              className="flex-1 h-9 px-3 font-mono text-xs bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-orange-600"
+            />
+            <button
+              type="button"
+              onClick={handleQuickAddDomain}
+              className="h-9 px-3.5 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 whitespace-nowrap shrink-0"
+            >
+              Simpan & Pilih Domain
             </button>
           </div>
         )}
@@ -1181,7 +1325,9 @@ export function LinkComposer({
               {batchRows.map((row, index) => {
                 const issue = batchValidation.rowIssues.get(row.rowId);
                 const cleanRowSlug = sanitizeSlug(row.slug);
-                const rowShortUrl = cleanRowSlug ? buildShortUrl(settings, cleanRowSlug) : '';
+                const rowShortUrl = cleanRowSlug
+                  ? buildShortUrl(settings, cleanRowSlug, undefined, cleanSelectedDomain)
+                  : '';
                 const detected = row.baseUrl.trim() ? detectPlatform(row.baseUrl) : null;
 
                 return (
@@ -1361,7 +1507,7 @@ export function LinkComposer({
                 type="button"
                 onClick={() => {
                   const allUrls = recentResults
-                    .map((item) => buildShortUrl(settings, item.slug))
+                    .map((item) => buildShortUrl(settings, item.slug, undefined, item.linkDomain))
                     .join('\n');
                   copyText(allUrls, 'batch-all-urls');
                 }}
@@ -1384,7 +1530,10 @@ export function LinkComposer({
                 type="button"
                 onClick={() => {
                   const withTitles = recentResults
-                    .map((item) => `${item.title}\n${buildShortUrl(settings, item.slug)}`)
+                    .map(
+                      (item) =>
+                        `${item.title}\n${buildShortUrl(settings, item.slug, undefined, item.linkDomain)}`
+                    )
                     .join('\n\n');
                   copyText(withTitles, 'batch-with-titles');
                 }}
@@ -1416,11 +1565,11 @@ export function LinkComposer({
 
           <div className="bg-white border border-emerald-200 rounded-lg divide-y divide-slate-100 max-h-60 overflow-y-auto">
             {recentResults.map((item, idx) => {
-              const fullShort = buildShortUrl(settings, item.slug);
-              const key = `recent-${item.slug}`;
+              const fullShort = buildShortUrl(settings, item.slug, undefined, item.linkDomain);
+              const key = `recent-${item.linkDomain}-${item.slug}`;
               return (
                 <div
-                  key={item.slug}
+                  key={key}
                   className="px-3 py-2 flex items-center justify-between gap-3 text-xs"
                 >
                   <div className="min-w-0 flex-1">
