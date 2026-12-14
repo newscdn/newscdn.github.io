@@ -1,21 +1,18 @@
 import { User, signInWithPopup, signOut } from 'firebase/auth';
 import { Lock, LogOut, ShieldAlert } from 'lucide-react';
 import { useState } from 'react';
-import { OWNER_EMAIL, auth, googleProvider } from '../firebase';
+import { auth, googleProvider } from '../firebase';
 
 interface AuthGateProps {
   authReady: boolean;
   user: User | null;
+  isWrongAccount: boolean;
   domainDisplay: string;
 }
 
-export function AuthGate({ authReady, user, domainDisplay }: AuthGateProps) {
+export function AuthGate({ authReady, user, isWrongAccount, domainDisplay }: AuthGateProps) {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
-
-  const isWrongAccount =
-    Boolean(user) &&
-    (user?.email?.toLowerCase() !== OWNER_EMAIL.toLowerCase() || !user?.emailVerified);
 
   const handleGoogleLogin = async () => {
     setError('');
@@ -73,8 +70,7 @@ export function AuthGate({ authReady, user, domainDisplay }: AuthGateProps) {
         ) : isWrongAccount ? (
           <div className="pt-5 space-y-4">
             <p className="text-xs text-slate-600 leading-relaxed">
-              Akun <span className="font-semibold text-slate-900">{user?.email || 'ini'}</span> tidak memiliki izin untuk membuka pengelola short link. Halaman ini khusus hanya untuk akun pemilik{' '}
-              <span className="font-mono text-slate-900">{OWNER_EMAIL}</span>.
+              Akun <span className="font-semibold text-slate-900">{user?.email || 'ini'}</span> tidak memiliki izin untuk membuka halaman ini. Silakan keluar dan masuk dengan akun pemilik yang terdaftar.
             </p>
 
             <button
@@ -89,13 +85,8 @@ export function AuthGate({ authReady, user, domainDisplay }: AuthGateProps) {
         ) : (
           <div className="pt-5 space-y-4">
             <p className="text-xs text-slate-600 leading-relaxed">
-              Website pengelola short link <span className="font-mono text-slate-800">{domainDisplay}</span> dikunci agar orang lain tidak dapat mengakses atau mengubah tautan Anda.
+              Halaman pengelola <span className="font-mono text-slate-800">{domainDisplay}</span> bersifat privat. Silakan masuk menggunakan akun Google pemilik yang berwenang.
             </p>
-
-            <div className="bg-slate-50 border border-slate-200 rounded-lg px-3.5 py-2.5 text-xs text-slate-600">
-              Masuk dengan akun Google pemilik:{' '}
-              <span className="font-mono font-medium text-slate-900">{OWNER_EMAIL}</span>
-            </div>
 
             {error && (
               <p role="alert" className="text-xs font-medium text-red-600 leading-relaxed">
