@@ -5,6 +5,11 @@ export const DEFAULT_FALLBACK_REDIRECT_URL =
 
 export const DEFAULT_SETTINGS: DomainSettings = {
   baseDomain: 'https://newscdn.github.io',
+  domains: [
+    'https://newscdn.github.io',
+    'https://cdnnews.github.io',
+    'https://cdnbaru.github.io',
+  ],
   pathPrefix: '',
   preferredMode: 'folder-200',
   rootFallbackUrl: DEFAULT_FALLBACK_REDIRECT_URL,
