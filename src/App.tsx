@@ -29,6 +29,7 @@ import {
 import {
   OperationType,
   auth,
+  buildScopedRedirectKey,
   checkIsOwnerAccount,
   db,
   handleFirestoreError,
@@ -39,7 +40,12 @@ import {
 import { ActiveView, DomainSettings, ShortLinkItem } from './types/shortlink';
 import { exportGitHubPagesZip } from './utils/githubPagesGenerator';
 import { loadLinks, loadSettings, saveLinks, saveSettings } from './utils/storage';
-import { getFullSlugPath, sanitizeDomain } from './utils/urlHelpers';
+import {
+  getFullSlugPath,
+  getLinkDomain,
+  normalizeDomainList,
+  sanitizeDomain,
+} from './utils/urlHelpers';
 
 const VIEW_TITLES: Record<ActiveView, string> = {
   links: 'Daftar Short Link',
@@ -95,8 +101,14 @@ export default function App() {
 
     (async () => {
       try {
-        const redirectDocId = slugToRedirectDocId(queryRedirectSlug);
-        const snap = await getDoc(doc(db, 'redirects', redirectDocId));
+        const scopedId = slugToRedirectDocId(
+          buildScopedRedirectKey(window.location.origin, queryRedirectSlug)
+        );
+        const legacyId = slugToRedirectDocId(queryRedirectSlug);
+        let snap = await getDoc(doc(db, 'redirects', scopedId));
+        if (!snap.exists() && legacyId !== scopedId) {
+          snap = await getDoc(doc(db, 'redirects', legacyId));
+        }
         if (cancelled) return;
         if (snap.exists()) {
           const data = snap.data();
@@ -183,9 +195,14 @@ export default function App() {
 
         if (settingsSnap.exists()) {
           const raw = settingsSnap.data();
+          const nextBase = sanitizeDomain(raw.baseDomain ?? DEFAULT_SETTINGS.baseDomain);
           loadedSettings = {
             ...DEFAULT_SETTINGS,
-            baseDomain: raw.baseDomain ?? DEFAULT_SETTINGS.baseDomain,
+            baseDomain: nextBase,
+            domains: normalizeDomainList(
+              Array.isArray(raw.domains) ? raw.domains : DEFAULT_SETTINGS.domains,
+              nextBase
+            ),
             pathPrefix: raw.pathPrefix ?? DEFAULT_SETTINGS.pathPrefix,
             preferredMode: raw.preferredMode ?? DEFAULT_SETTINGS.preferredMode,
             rootFallbackUrl: raw.rootFallbackUrl || DEFAULT_FALLBACK_REDIRECT_URL,
@@ -225,7 +242,7 @@ export default function App() {
           });
 
           for (const item of seedLinks) {
-            const cleanDoc = sanitizeShortLinkDoc(item, uid);
+            const cleanDoc = sanitizeShortLinkDoc(item, uid, seedSettings.baseDomain);
             batch.set(doc(db, 'links', cleanDoc.id), {
               ...cleanDoc,
               createdAt: serverTimestamp(),
@@ -234,7 +251,10 @@ export default function App() {
 
             const fullPath = getFullSlugPath(seedSettings, cleanDoc.slug);
             if (fullPath) {
-              batch.set(doc(db, 'redirects', slugToRedirectDocId(fullPath)), {
+              const redirectId = slugToRedirectDocId(
+                buildScopedRedirectKey(cleanDoc.linkDomain, fullPath)
+              );
+              batch.set(doc(db, 'redirects', redirectId), {
                 linkId: cleanDoc.id,
                 fullPath,
                 targetUrl: cleanDoc.targetUrl,
@@ -259,6 +279,7 @@ export default function App() {
             return {
               id: d.id,
               slug: String(data.slug || ''),
+              linkDomain: sanitizeDomain(String(data.linkDomain || loadedSettings.baseDomain)),
               baseUrl: String(data.baseUrl || ''),
               targetUrl: String(data.targetUrl || ''),
               title: String(data.title || ''),
@@ -327,8 +348,6 @@ export default function App() {
     };
   }, [links]);
 
-  const existingSlugs = useMemo(() => links.map((l) => l.slug), [links]);
-
   const handleSaveLink = async (
     payload: Omit<ShortLinkItem, 'id' | 'createdAt' | 'updatedAt'>,
     editingId?: string
@@ -342,15 +361,17 @@ export default function App() {
       const updatedItem: ShortLinkItem = {
         ...(existingItem || { id: editingId, createdAt: now }),
         ...payload,
+        linkDomain: sanitizeDomain(payload.linkDomain || settings.baseDomain),
         id: editingId,
         updatedAt: now,
       };
-      const cleanDoc = sanitizeShortLinkDoc(updatedItem, uid);
+      const cleanDoc = sanitizeShortLinkDoc(updatedItem, uid, settings.baseDomain);
 
       try {
         const batch = writeBatch(db);
         batch.update(doc(db, 'links', editingId), {
           slug: cleanDoc.slug,
+          linkDomain: cleanDoc.linkDomain,
           baseUrl: cleanDoc.baseUrl,
           targetUrl: cleanDoc.targetUrl,
           title: cleanDoc.title,
@@ -366,13 +387,32 @@ export default function App() {
           updatedAt: serverTimestamp(),
         });
 
+        const oldDomain = existingItem
+          ? getLinkDomain(existingItem, settings)
+          : cleanDoc.linkDomain;
         const oldFullPath = existingItem ? getFullSlugPath(settings, existingItem.slug) : '';
         const newFullPath = getFullSlugPath(settings, cleanDoc.slug);
-        if (oldFullPath && oldFullPath !== newFullPath) {
-          batch.delete(doc(db, 'redirects', slugToRedirectDocId(oldFullPath)));
+
+        if (oldFullPath && (oldFullPath !== newFullPath || oldDomain !== cleanDoc.linkDomain)) {
+          batch.delete(
+            doc(
+              db,
+              'redirects',
+              slugToRedirectDocId(buildScopedRedirectKey(oldDomain, oldFullPath))
+            )
+          );
+          const anotherUsesLegacy = links.some(
+            (l) => l.id !== editingId && getFullSlugPath(settings, l.slug) === oldFullPath
+          );
+          if (!anotherUsesLegacy) {
+            batch.delete(doc(db, 'redirects', slugToRedirectDocId(oldFullPath)));
+          }
         }
         if (newFullPath) {
-          batch.set(doc(db, 'redirects', slugToRedirectDocId(newFullPath)), {
+          const newRedirectId = slugToRedirectDocId(
+            buildScopedRedirectKey(cleanDoc.linkDomain, newFullPath)
+          );
+          batch.set(doc(db, 'redirects', newRedirectId), {
             linkId: editingId,
             fullPath: newFullPath,
             targetUrl: cleanDoc.targetUrl,
@@ -397,11 +437,12 @@ export default function App() {
       const newId = `lnk-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const newItem: ShortLinkItem = {
         ...payload,
+        linkDomain: sanitizeDomain(payload.linkDomain || settings.baseDomain),
         id: newId,
         createdAt: now,
         updatedAt: now,
       };
-      const cleanDoc = sanitizeShortLinkDoc(newItem, uid);
+      const cleanDoc = sanitizeShortLinkDoc(newItem, uid, settings.baseDomain);
 
       try {
         const batch = writeBatch(db);
@@ -412,7 +453,10 @@ export default function App() {
         });
         const fullPath = getFullSlugPath(settings, cleanDoc.slug);
         if (fullPath) {
-          batch.set(doc(db, 'redirects', slugToRedirectDocId(fullPath)), {
+          const redirectId = slugToRedirectDocId(
+            buildScopedRedirectKey(cleanDoc.linkDomain, fullPath)
+          );
+          batch.set(doc(db, 'redirects', redirectId), {
             linkId: cleanDoc.id,
             fullPath,
             targetUrl: cleanDoc.targetUrl,
@@ -431,7 +475,8 @@ export default function App() {
       const nextLinks = [newItem, ...links];
       setLinks(nextLinks);
       saveLinks(nextLinks);
-      showNotice(`Short link ${domainDisplay}/${cleanDoc.slug} berhasil dibuat.`);
+      const cleanHost = cleanDoc.linkDomain.replace(/^https?:\/\//, '');
+      showNotice(`Short link ${cleanHost}/${cleanDoc.slug} berhasil dibuat.`);
     }
   };
 
@@ -441,6 +486,7 @@ export default function App() {
     const now = new Date().toISOString();
     const newItems: ShortLinkItem[] = items.map((payload, idx) => ({
       ...payload,
+      linkDomain: sanitizeDomain(payload.linkDomain || settings.baseDomain),
       id: `lnk-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
       createdAt: now,
       updatedAt: now,
@@ -452,7 +498,7 @@ export default function App() {
         const chunk = newItems.slice(i, i + 200);
         const batch = writeBatch(db);
         for (const item of chunk) {
-          const cleanDoc = sanitizeShortLinkDoc(item, uid);
+          const cleanDoc = sanitizeShortLinkDoc(item, uid, settings.baseDomain);
           batch.set(doc(db, 'links', cleanDoc.id), {
             ...cleanDoc,
             createdAt: serverTimestamp(),
@@ -460,7 +506,10 @@ export default function App() {
           });
           const fullPath = getFullSlugPath(settings, cleanDoc.slug);
           if (fullPath) {
-            batch.set(doc(db, 'redirects', slugToRedirectDocId(fullPath)), {
+            const redirectId = slugToRedirectDocId(
+              buildScopedRedirectKey(cleanDoc.linkDomain, fullPath)
+            );
+            batch.set(doc(db, 'redirects', redirectId), {
               linkId: cleanDoc.id,
               fullPath,
               targetUrl: cleanDoc.targetUrl,
@@ -481,7 +530,8 @@ export default function App() {
     const nextLinks = [...newItems, ...links];
     setLinks(nextLinks);
     saveLinks(nextLinks);
-    showNotice(`${newItems.length} short link ${domainDisplay} berhasil dibuat sekaligus.`);
+    const batchHost = (newItems[0]?.linkDomain || settings.baseDomain).replace(/^https?:\/\//, '');
+    showNotice(`${newItems.length} short link (${batchHost}) berhasil dibuat sekaligus.`);
   };
 
   const handleDeleteLink = async (id: string) => {
@@ -494,7 +544,16 @@ export default function App() {
       if (target) {
         const fullPath = getFullSlugPath(settings, target.slug);
         if (fullPath) {
-          batch.delete(doc(db, 'redirects', slugToRedirectDocId(fullPath)));
+          const targetDomain = getLinkDomain(target, settings);
+          batch.delete(
+            doc(db, 'redirects', slugToRedirectDocId(buildScopedRedirectKey(targetDomain, fullPath)))
+          );
+          const anotherUsesLegacy = links.some(
+            (l) => l.id !== id && getFullSlugPath(settings, l.slug) === fullPath
+          );
+          if (!anotherUsesLegacy) {
+            batch.delete(doc(db, 'redirects', slugToRedirectDocId(fullPath)));
+          }
         }
       }
       await batch.commit();
@@ -527,8 +586,15 @@ export default function App() {
       });
       const fullPath = getFullSlugPath(settings, target.slug);
       if (fullPath) {
-        const cleanDoc = sanitizeShortLinkDoc({ ...target, active: nextActive }, user.uid);
-        batch.set(doc(db, 'redirects', slugToRedirectDocId(fullPath)), {
+        const cleanDoc = sanitizeShortLinkDoc(
+          { ...target, active: nextActive },
+          user.uid,
+          settings.baseDomain
+        );
+        const redirectId = slugToRedirectDocId(
+          buildScopedRedirectKey(cleanDoc.linkDomain, fullPath)
+        );
+        batch.set(doc(db, 'redirects', redirectId), {
           linkId: cleanDoc.id,
           fullPath,
           targetUrl: cleanDoc.targetUrl,
@@ -556,17 +622,19 @@ export default function App() {
   const handleImportLinks = async (imported: ShortLinkItem[]) => {
     if (!user || imported.length === 0) return;
     const uid = user.uid;
-    const bySlug = new Map<string, ShortLinkItem>();
+    const byKey = new Map<string, ShortLinkItem>();
     for (const item of links) {
-      bySlug.set(item.slug, item);
+      byKey.set(`${getLinkDomain(item, settings)}|${item.slug}`, item);
     }
     const mergedToSave: ShortLinkItem[] = [];
     for (const item of imported) {
-      const existing = bySlug.get(item.slug);
+      const itemDomain = getLinkDomain(item, settings);
+      const mapKey = `${itemDomain}|${item.slug}`;
+      const existing = byKey.get(mapKey);
       const nextItem: ShortLinkItem = existing
-        ? { ...item, id: existing.id, createdAt: existing.createdAt }
-        : item;
-      bySlug.set(item.slug, nextItem);
+        ? { ...item, linkDomain: itemDomain, id: existing.id, createdAt: existing.createdAt }
+        : { ...item, linkDomain: itemDomain };
+      byKey.set(mapKey, nextItem);
       mergedToSave.push(nextItem);
     }
 
@@ -575,11 +643,12 @@ export default function App() {
         const chunk = mergedToSave.slice(i, i + 200);
         const batch = writeBatch(db);
         for (const item of chunk) {
-          const cleanDoc = sanitizeShortLinkDoc(item, uid);
+          const cleanDoc = sanitizeShortLinkDoc(item, uid, settings.baseDomain);
           const existed = links.some((l) => l.id === cleanDoc.id);
           if (existed) {
             batch.update(doc(db, 'links', cleanDoc.id), {
               slug: cleanDoc.slug,
+              linkDomain: cleanDoc.linkDomain,
               baseUrl: cleanDoc.baseUrl,
               targetUrl: cleanDoc.targetUrl,
               title: cleanDoc.title,
@@ -603,7 +672,10 @@ export default function App() {
           }
           const fullPath = getFullSlugPath(settings, cleanDoc.slug);
           if (fullPath) {
-            batch.set(doc(db, 'redirects', slugToRedirectDocId(fullPath)), {
+            const redirectId = slugToRedirectDocId(
+              buildScopedRedirectKey(cleanDoc.linkDomain, fullPath)
+            );
+            batch.set(doc(db, 'redirects', redirectId), {
               linkId: cleanDoc.id,
               fullPath,
               targetUrl: cleanDoc.targetUrl,
@@ -621,7 +693,7 @@ export default function App() {
       handleFirestoreError(err, OperationType.WRITE, 'links');
     }
 
-    const nextLinks = Array.from(bySlug.values());
+    const nextLinks = Array.from(byKey.values());
     setLinks(nextLinks);
     saveLinks(nextLinks);
     showNotice(`${imported.length} tautan berhasil digabungkan ke database.`);
@@ -630,11 +702,16 @@ export default function App() {
   const handleSaveSettings = async (next: DomainSettings) => {
     if (!user) return;
     const uid = user.uid;
-    const prefixChanged = next.pathPrefix !== settings.pathPrefix;
+    const normalizedNext: DomainSettings = {
+      ...next,
+      baseDomain: sanitizeDomain(next.baseDomain),
+      domains: normalizeDomainList(next.domains, next.baseDomain),
+    };
+    const prefixChanged = normalizedNext.pathPrefix !== settings.pathPrefix;
 
     try {
       const batch = writeBatch(db);
-      const cleanSettingsDoc = sanitizeDomainSettingsDoc(next, uid);
+      const cleanSettingsDoc = sanitizeDomainSettingsDoc(normalizedNext, uid);
       batch.set(doc(db, 'settings', 'domain'), {
         ...cleanSettingsDoc,
         updatedAt: serverTimestamp(),
@@ -647,23 +724,34 @@ export default function App() {
 
       if (prefixChanged) {
         for (const item of links.slice(0, 200)) {
+          const itemDomain = getLinkDomain(item, settings);
           const oldPath = getFullSlugPath(settings, item.slug);
-          const newPath = getFullSlugPath(next, item.slug);
+          const newPath = getFullSlugPath(normalizedNext, item.slug);
           if (oldPath && oldPath !== newPath) {
+            batch.delete(
+              doc(db, 'redirects', slugToRedirectDocId(buildScopedRedirectKey(itemDomain, oldPath)))
+            );
             batch.delete(doc(db, 'redirects', slugToRedirectDocId(oldPath)));
           }
           if (newPath) {
-            const cleanDoc = sanitizeShortLinkDoc(item, uid);
-            batch.set(doc(db, 'redirects', slugToRedirectDocId(newPath)), {
-              linkId: cleanDoc.id,
-              fullPath: newPath,
-              targetUrl: cleanDoc.targetUrl,
-              title: cleanDoc.title,
-              delaySeconds: cleanDoc.delaySeconds,
-              active: cleanDoc.active,
-              ownerId: uid,
-              updatedAt: serverTimestamp(),
-            });
+            const cleanDoc = sanitizeShortLinkDoc(item, uid, normalizedNext.baseDomain);
+            batch.set(
+              doc(
+                db,
+                'redirects',
+                slugToRedirectDocId(buildScopedRedirectKey(cleanDoc.linkDomain, newPath))
+              ),
+              {
+                linkId: cleanDoc.id,
+                fullPath: newPath,
+                targetUrl: cleanDoc.targetUrl,
+                title: cleanDoc.title,
+                delaySeconds: cleanDoc.delaySeconds,
+                active: cleanDoc.active,
+                ownerId: uid,
+                updatedAt: serverTimestamp(),
+              }
+            );
           }
         }
       }
@@ -673,9 +761,26 @@ export default function App() {
       handleFirestoreError(err, OperationType.WRITE, 'settings/domain');
     }
 
-    setSettings(next);
-    saveSettings(next);
+    setSettings(normalizedNext);
+    saveSettings(normalizedNext);
     showNotice('Pengaturan domain berhasil disimpan.');
+  };
+
+  const handleAddDomain = async (domainUrl: string): Promise<string | null> => {
+    const clean = sanitizeDomain(domainUrl);
+    const currentDomains = normalizeDomainList(settings.domains, settings.baseDomain);
+    if (currentDomains.includes(clean)) {
+      return clean;
+    }
+    if (currentDomains.length >= 25) {
+      showNotice('Maksimal 25 domain dapat disimpan.');
+      return null;
+    }
+    await handleSaveSettings({
+      ...settings,
+      domains: [...currentDomains, clean],
+    });
+    return clean;
   };
 
   const handleResetSampleData = async () => {
@@ -688,6 +793,10 @@ export default function App() {
         batch.delete(doc(db, 'links', existingItem.id));
         const oldPath = getFullSlugPath(settings, existingItem.slug);
         if (oldPath) {
+          const itemDomain = getLinkDomain(existingItem, settings);
+          batch.delete(
+            doc(db, 'redirects', slugToRedirectDocId(buildScopedRedirectKey(itemDomain, oldPath)))
+          );
           batch.delete(doc(db, 'redirects', slugToRedirectDocId(oldPath)));
         }
       }
@@ -702,7 +811,7 @@ export default function App() {
         updatedAt: serverTimestamp(),
       });
       for (const sample of INITIAL_LINKS) {
-        const cleanDoc = sanitizeShortLinkDoc(sample, uid);
+        const cleanDoc = sanitizeShortLinkDoc(sample, uid, DEFAULT_SETTINGS.baseDomain);
         batch.set(doc(db, 'links', cleanDoc.id), {
           ...cleanDoc,
           createdAt: serverTimestamp(),
@@ -710,7 +819,10 @@ export default function App() {
         });
         const newPath = getFullSlugPath(DEFAULT_SETTINGS, cleanDoc.slug);
         if (newPath) {
-          batch.set(doc(db, 'redirects', slugToRedirectDocId(newPath)), {
+          const redirectId = slugToRedirectDocId(
+            buildScopedRedirectKey(cleanDoc.linkDomain, newPath)
+          );
+          batch.set(doc(db, 'redirects', redirectId), {
             linkId: cleanDoc.id,
             fullPath: newPath,
             targetUrl: cleanDoc.targetUrl,
@@ -738,7 +850,9 @@ export default function App() {
   const handleQuickExportZip = async () => {
     setIsExporting(true);
     try {
-      const blob = await exportGitHubPagesZip(links, settings);
+      const defaultDomain = sanitizeDomain(settings.baseDomain);
+      const defaultLinks = links.filter((l) => getLinkDomain(l, settings) === defaultDomain);
+      const blob = await exportGitHubPagesZip(defaultLinks, settings);
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -895,10 +1009,11 @@ export default function App() {
 
               <LinkComposer
                 settings={settings}
-                existingSlugs={existingSlugs}
+                existingLinks={links}
                 editingLink={editingLink}
                 onSave={handleSaveLink}
                 onSaveBatch={handleSaveBatch}
+                onAddDomain={handleAddDomain}
                 onCancelEdit={() => setEditingLink(null)}
               />
 
