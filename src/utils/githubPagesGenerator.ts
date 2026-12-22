@@ -218,9 +218,10 @@ export function generateStaticSlugHtml(link: ShortLinkItem, settings: DomainSett
 export function generate404Html(
   links: ShortLinkItem[],
   settings: DomainSettings,
-  options?: { templateOnly?: boolean }
+  options?: { templateOnly?: boolean; workerUrl?: string }
 ): string {
   const templateOnly = Boolean(options?.templateOnly);
+  const cleanWorkerUrl = String(options?.workerUrl || '').trim().replace(/\/+$/, '');
   const payload = templateOnly ? { links: {} } : buildLinksPayload(links, settings);
   const compactMap: Record<string, { url: string; title: string; delay: number }> = {};
   for (const [slug, data] of Object.entries(payload.links)) {
@@ -238,6 +239,7 @@ export function generate404Html(
   const configuredHostJson = safeJsonForInlineScript(domainHost);
   const hubHostJson = safeJsonForInlineScript(PRIMARY_HUB_HOST);
   const centralUrlJson = safeJsonForInlineScript(CENTRAL_LINKS_URL);
+  const workerUrlJson = safeJsonForInlineScript(cleanWorkerUrl);
   const brandName = escapeHtml(settings.brandName || 'NewsCDN');
 
   return `<!doctype html>
@@ -292,6 +294,7 @@ export function generate404Html(
     </main>
     <script>
       (function () {
+        var CLOUDFLARE_WORKER_URL = ${workerUrlJson};
         var PRIMARY_HUB_HOST = ${hubHostJson};
         var CENTRAL_LINKS_URL = ${centralUrlJson};
         var CONFIGURED_HOST = ${configuredHostJson};
@@ -426,41 +429,68 @@ export function generate404Html(
           brandEl.textContent = currentHost;
         }
 
-        var primaryUrl = currentHost === PRIMARY_HUB_HOST ? '/links.json' : CENTRAL_LINKS_URL;
-        var secondaryUrl = currentHost === PRIMARY_HUB_HOST ? null : '/links.json';
+        function runStaticFallback() {
+          var primaryUrl = currentHost === PRIMARY_HUB_HOST ? '/links.json' : CENTRAL_LINKS_URL;
+          var secondaryUrl = currentHost === PRIMARY_HUB_HOST ? null : '/links.json';
 
-        fetchJson(primaryUrl)
-          .then(function (data) {
-            if (data) {
-              if (resolveFromData(data, currentHost, pathSlug)) return true;
-              if (!TEMPLATE_ONLY && INLINE_LINKS[pathSlug] && performRedirect(INLINE_LINKS[pathSlug])) {
-                return true;
-              }
-              redirectToFallback(data.fallbackUrl || DEFAULT_FALLBACK_URL);
-              return true;
-            }
-            if (secondaryUrl) {
-              return fetchJson(secondaryUrl).then(function (localData) {
-                if (localData && resolveFromData(localData, currentHost, pathSlug)) return true;
+          return fetchJson(primaryUrl)
+            .then(function (data) {
+              if (data) {
+                if (resolveFromData(data, currentHost, pathSlug)) return true;
                 if (!TEMPLATE_ONLY && INLINE_LINKS[pathSlug] && performRedirect(INLINE_LINKS[pathSlug])) {
                   return true;
                 }
-                redirectToFallback((localData && localData.fallbackUrl) || DEFAULT_FALLBACK_URL);
-                return false;
-              });
-            }
-            if (!TEMPLATE_ONLY && INLINE_LINKS[pathSlug] && performRedirect(INLINE_LINKS[pathSlug])) {
-              return true;
-            }
-            redirectToFallback(DEFAULT_FALLBACK_URL);
-            return false;
-          })
-          .catch(function () {
-            if (!TEMPLATE_ONLY && INLINE_LINKS[pathSlug] && performRedirect(INLINE_LINKS[pathSlug])) {
-              return;
-            }
-            redirectToFallback(DEFAULT_FALLBACK_URL);
-          });
+                redirectToFallback(data.fallbackUrl || DEFAULT_FALLBACK_URL);
+                return true;
+              }
+              if (secondaryUrl) {
+                return fetchJson(secondaryUrl).then(function (localData) {
+                  if (localData && resolveFromData(localData, currentHost, pathSlug)) return true;
+                  if (!TEMPLATE_ONLY && INLINE_LINKS[pathSlug] && performRedirect(INLINE_LINKS[pathSlug])) {
+                    return true;
+                  }
+                  redirectToFallback((localData && localData.fallbackUrl) || DEFAULT_FALLBACK_URL);
+                  return false;
+                });
+              }
+              if (!TEMPLATE_ONLY && INLINE_LINKS[pathSlug] && performRedirect(INLINE_LINKS[pathSlug])) {
+                return true;
+              }
+              redirectToFallback(DEFAULT_FALLBACK_URL);
+              return false;
+            })
+            .catch(function () {
+              if (!TEMPLATE_ONLY && INLINE_LINKS[pathSlug] && performRedirect(INLINE_LINKS[pathSlug])) {
+                return;
+              }
+              redirectToFallback(DEFAULT_FALLBACK_URL);
+            });
+        }
+
+        if (CLOUDFLARE_WORKER_URL && isSafeHttpUrl(CLOUDFLARE_WORKER_URL)) {
+          var workerEndpoint =
+            CLOUDFLARE_WORKER_URL.replace(/\\/+$/, '') +
+            '/r?d=' + encodeURIComponent(currentHost) +
+            '&s=' + encodeURIComponent(pathSlug);
+          fetchJson(workerEndpoint)
+            .then(function (res) {
+              if (res && typeof res === 'object') {
+                if (res.found && isSafeHttpUrl(res.url)) {
+                  performRedirect({ url: res.url, title: res.title, delay: res.delay });
+                  return;
+                }
+                redirectToFallback(res.fallbackUrl || DEFAULT_FALLBACK_URL);
+                return;
+              }
+              runStaticFallback();
+            })
+            .catch(function () {
+              runStaticFallback();
+            });
+          return;
+        }
+
+        runStaticFallback();
       })();
     </script>
   </body>
@@ -471,9 +501,10 @@ export function generate404Html(
 export function generateRootIndexHtml(
   links: ShortLinkItem[],
   settings: DomainSettings,
-  options?: { templateOnly?: boolean }
+  options?: { templateOnly?: boolean; workerUrl?: string }
 ): string {
   const templateOnly = Boolean(options?.templateOnly);
+  const cleanWorkerUrl = String(options?.workerUrl || '').trim().replace(/\/+$/, '');
   const payload = templateOnly ? { links: {} } : buildLinksPayload(links, settings);
   const compactMap: Record<string, { url: string; title: string; delay: number }> = {};
   for (const [slug, data] of Object.entries(payload.links)) {
@@ -491,6 +522,7 @@ export function generateRootIndexHtml(
   const configuredHostJson = safeJsonForInlineScript(domainHost);
   const hubHostJson = safeJsonForInlineScript(PRIMARY_HUB_HOST);
   const centralUrlJson = safeJsonForInlineScript(CENTRAL_LINKS_URL);
+  const workerUrlJson = safeJsonForInlineScript(cleanWorkerUrl);
   const brandName = escapeHtml(settings.brandName || 'NewsCDN');
   const domainDisplay = escapeHtml(domainHost);
 
@@ -560,6 +592,7 @@ export function generateRootIndexHtml(
     </main>
     <script>
       (function () {
+        var CLOUDFLARE_WORKER_URL = ${workerUrlJson};
         var PRIMARY_HUB_HOST = ${hubHostJson};
         var CENTRAL_LINKS_URL = ${centralUrlJson};
         var CONFIGURED_HOST = ${configuredHostJson};
@@ -618,45 +651,72 @@ export function generateRootIndexHtml(
         }
 
         var currentHost = normalizeHost(window.location.hostname) || CONFIGURED_HOST || PRIMARY_HUB_HOST;
-        var primaryUrl = currentHost === PRIMARY_HUB_HOST ? '/links.json' : CENTRAL_LINKS_URL;
 
-        fetchJson(primaryUrl)
-          .then(function (data) {
-            if (data && typeof data === 'object') {
-              var matched = null;
-              if (data.byDomain && data.byDomain[currentHost]) {
-                matched = data.byDomain[currentHost][candidate] || null;
-              }
-              if (!matched && data.links) {
-                var dataHost = normalizeHost(data.domain);
-                if (!data.byDomain || !dataHost || dataHost === currentHost) {
-                  matched = data.links[candidate] || null;
+        function runStaticIndexLookup() {
+          var primaryUrl = currentHost === PRIMARY_HUB_HOST ? '/links.json' : CENTRAL_LINKS_URL;
+          return fetchJson(primaryUrl)
+            .then(function (data) {
+              if (data && typeof data === 'object') {
+                var matched = null;
+                if (data.byDomain && data.byDomain[currentHost]) {
+                  matched = data.byDomain[currentHost][candidate] || null;
                 }
-              }
-              if (matched && matched.active !== false && isSafeHttpUrl(matched.url)) {
-                window.location.replace(matched.url);
+                if (!matched && data.links) {
+                  var dataHost = normalizeHost(data.domain);
+                  if (!data.byDomain || !dataHost || dataHost === currentHost) {
+                    matched = data.links[candidate] || null;
+                  }
+                }
+                if (matched && matched.active !== false && isSafeHttpUrl(matched.url)) {
+                  window.location.replace(matched.url);
+                  return;
+                }
+                if (!TEMPLATE_ONLY && INLINE_LINKS[candidate] && isSafeHttpUrl(INLINE_LINKS[candidate].url)) {
+                  window.location.replace(INLINE_LINKS[candidate].url);
+                  return;
+                }
+                redirectToFallback(data.fallbackUrl || DEFAULT_FALLBACK_URL);
                 return;
               }
               if (!TEMPLATE_ONLY && INLINE_LINKS[candidate] && isSafeHttpUrl(INLINE_LINKS[candidate].url)) {
                 window.location.replace(INLINE_LINKS[candidate].url);
                 return;
               }
-              redirectToFallback(data.fallbackUrl || DEFAULT_FALLBACK_URL);
-              return;
-            }
-            if (!TEMPLATE_ONLY && INLINE_LINKS[candidate] && isSafeHttpUrl(INLINE_LINKS[candidate].url)) {
-              window.location.replace(INLINE_LINKS[candidate].url);
-              return;
-            }
-            redirectToFallback(DEFAULT_FALLBACK_URL);
-          })
-          .catch(function () {
-            if (!TEMPLATE_ONLY && INLINE_LINKS[candidate] && isSafeHttpUrl(INLINE_LINKS[candidate].url)) {
-              window.location.replace(INLINE_LINKS[candidate].url);
-            } else {
               redirectToFallback(DEFAULT_FALLBACK_URL);
-            }
-          });
+            })
+            .catch(function () {
+              if (!TEMPLATE_ONLY && INLINE_LINKS[candidate] && isSafeHttpUrl(INLINE_LINKS[candidate].url)) {
+                window.location.replace(INLINE_LINKS[candidate].url);
+              } else {
+                redirectToFallback(DEFAULT_FALLBACK_URL);
+              }
+            });
+        }
+
+        if (CLOUDFLARE_WORKER_URL && isSafeHttpUrl(CLOUDFLARE_WORKER_URL)) {
+          var workerEndpoint =
+            CLOUDFLARE_WORKER_URL.replace(/\\/+$/, '') +
+            '/r?d=' + encodeURIComponent(currentHost) +
+            '&s=' + encodeURIComponent(candidate);
+          fetchJson(workerEndpoint)
+            .then(function (res) {
+              if (res && typeof res === 'object') {
+                if (res.found && isSafeHttpUrl(res.url)) {
+                  window.location.replace(res.url);
+                  return;
+                }
+                redirectToFallback(res.fallbackUrl || DEFAULT_FALLBACK_URL);
+                return;
+              }
+              runStaticIndexLookup();
+            })
+            .catch(function () {
+              runStaticIndexLookup();
+            });
+          return;
+        }
+
+        runStaticIndexLookup();
       })();
     </script>
   </body>
@@ -667,13 +727,36 @@ export function generateRootIndexHtml(
 export function generateReadmeMd(
   links: ShortLinkItem[],
   settings: DomainSettings,
-  options?: { combineAllDomains?: boolean }
+  options?: { combineAllDomains?: boolean; workerUrl?: string }
 ): string {
   const payload = buildLinksPayload(links, settings, options);
   const domain = sanitizeDomain(settings.baseDomain);
   const host = extractHost(domain);
   const repoHint = host.endsWith('.github.io') ? `${host.split('.')[0]}/${host}` : host;
   const firstSlug = Object.keys(payload.links)[0] || 'promo-shopee';
+  const cleanWorkerUrl = String(options?.workerUrl || '').trim().replace(/\/+$/, '');
+
+  if (cleanWorkerUrl) {
+    return `# Short Link Redirect (Cloudflare Workers + D1 — Otomatis & Gratis)
+
+Paket ini sudah terhubung langsung ke Cloudflare Worker + D1:
+**\`${cleanWorkerUrl}\`**
+
+Setiap kali Anda membuat, mengubah, atau menghapus short link di dashboard \`https://newscdn.github.io\`, link langsung aktif **< 1 detik** di seluruh domain (\`newscdn.github.io\`, \`cdnnews.github.io\`, \`cdnbaru.github.io\`) tanpa upload ulang \`links.json\` dan **0 kuota Firestore** untuk pengunjung.
+
+## File yang Disertakan
+
+1. \`404.html\` — Router instan ke Cloudflare D1 (dengan fallback \`links.json\` & link fallback jika slug tidak ditemukan).
+2. \`index.html\` — Halaman beranda & router query parameter (\`${domain}/?go=${firstSlug}\`).
+3. \`links.json\` — Cadangan statis berisi seluruh short link aktif (${payload.totalActive} tautan).
+4. \`.nojekyll\` — Memastikan GitHub Pages menyajikan semua folder dan file tanpa diproses Jekyll.
+
+## Cara Pasang (Cukup 1 Kali)
+
+1. Unggah file di paket ini ke root repository **\`${repoHint}\`** (branch \`main\`).
+2. Selesai! Selanjutnya Anda tidak perlu upload file lagi.
+`;
+  }
 
   return `# Short Link Redirect (Mode Statis Penuh — 0 Kuota Firestore)
 
@@ -699,16 +782,20 @@ Paket ini menggunakan **file statis \`links.json\` terpusat** di \`https://newsc
 export async function exportGitHubPagesZip(
   links: ShortLinkItem[],
   settings: DomainSettings,
-  options?: { combineAllDomains?: boolean }
+  options?: { combineAllDomains?: boolean; workerUrl?: string }
 ): Promise<Blob> {
   const combineAll = Boolean(options?.combineAllDomains);
+  const workerUrl = String(options?.workerUrl || '').trim().replace(/\/+$/, '');
   const zip = new JSZip();
 
-  zip.file('index.html', generateRootIndexHtml(links, settings));
-  zip.file('404.html', generate404Html(links, settings));
+  zip.file('index.html', generateRootIndexHtml(links, settings, { workerUrl }));
+  zip.file('404.html', generate404Html(links, settings, { workerUrl }));
   zip.file('links.json', generateLinksJson(links, settings, { combineAllDomains: combineAll }));
   zip.file('.nojekyll', '');
-  zip.file('README.md', generateReadmeMd(links, settings, { combineAllDomains: combineAll }));
+  zip.file(
+    'README.md',
+    generateReadmeMd(links, settings, { combineAllDomains: combineAll, workerUrl })
+  );
 
   const targetHost = extractHost(settings.baseDomain);
   for (const item of links) {
@@ -720,7 +807,7 @@ export async function exportGitHubPagesZip(
     if (/\.(html?)$/i.test(fullPath)) {
       zip.file(fullPath, generateStaticSlugHtml(item, settings));
     } else if (/\.[a-z0-9]{1,8}$/i.test(fullPath)) {
-      // Slug berekstensi non-HTML (misalnya .mp4, .jpg, .pdf) ditangani langsung oleh 404.html + links.json
+      // Slug berekstensi non-HTML (misalnya .mp4, .jpg, .pdf) ditangani langsung oleh 404.html + Cloudflare D1 / links.json
       continue;
     } else {
       zip.file(`${fullPath}/index.html`, generateStaticSlugHtml(item, settings));
@@ -732,11 +819,13 @@ export async function exportGitHubPagesZip(
 
 export async function exportRedirectTemplateZip(
   domainUrl: string,
-  settings: DomainSettings
+  settings: DomainSettings,
+  options?: { workerUrl?: string }
 ): Promise<Blob> {
   const cleanDomain = sanitizeDomain(domainUrl);
   const host = extractHost(cleanDomain);
   const repoHint = host.endsWith('.github.io') ? `${host.split('.')[0]}/${host}` : host;
+  const workerUrl = String(options?.workerUrl || '').trim().replace(/\/+$/, '');
   const scopedSettings: DomainSettings = {
     ...settings,
     baseDomain: cleanDomain,
@@ -744,12 +833,29 @@ export async function exportRedirectTemplateZip(
   };
 
   const zip = new JSZip();
-  zip.file('404.html', generate404Html([], scopedSettings, { templateOnly: true }));
-  zip.file('index.html', generateRootIndexHtml([], scopedSettings, { templateOnly: true }));
+  zip.file('404.html', generate404Html([], scopedSettings, { templateOnly: true, workerUrl }));
+  zip.file('index.html', generateRootIndexHtml([], scopedSettings, { templateOnly: true, workerUrl }));
   zip.file('.nojekyll', '');
   zip.file(
     'README.md',
-    `# Template Redirect Statis (0 Kuota Firestore) untuk ${cleanDomain}
+    workerUrl
+      ? `# Template Redirect Instan (Cloudflare Workers + D1) untuk ${cleanDomain}
+
+Repository ini hanya berfungsi sebagai domain redirect ringan (tanpa dashboard, **0 kuota Firestore**).
+Semua short link dibaca langsung secara real-time dari Cloudflare Worker + D1:
+**\`${workerUrl}\`**
+
+## Cara Pasang (Cukup 1 Kali)
+
+1. Buka repository GitHub \`${repoHint}\`.
+2. Unggah 3 file ini ke root repository (branch \`main\`):
+   - \`404.html\`
+   - \`index.html\`
+   - \`.nojekyll\`
+3. Aktifkan GitHub Pages di **Settings → Pages → Deploy from branch (main / root)**.
+4. Selesai! Semua short link baru untuk **${host}** langsung aktif otomatis dalam **< 1 detik** tanpa perlu upload ulang.
+`
+      : `# Template Redirect Statis (0 Kuota Firestore) untuk ${cleanDomain}
 
 Repository ini hanya berfungsi sebagai domain redirect ringan (tanpa dashboard & tanpa memakai kuota Firestore).
 Seluruh data short link dibaca otomatis dari file terpusat **https://newscdn.github.io/links.json**.
