@@ -31,12 +31,13 @@ import {
 interface ExportViewProps {
   links: ShortLinkItem[];
   settings: DomainSettings;
+  workerUrl: string;
   onImportLinks: (imported: ShortLinkItem[]) => void;
 }
 
 type FileTab = '404' | 'links' | 'index' | 'slug';
 
-export function ExportView({ links, settings, onImportLinks }: ExportViewProps) {
+export function ExportView({ links, settings, workerUrl, onImportLinks }: ExportViewProps) {
   const domainOptions = useMemo(
     () => normalizeDomainList(settings.domains, settings.baseDomain),
     [settings.domains, settings.baseDomain]
@@ -88,16 +89,18 @@ export function ExportView({ links, settings, onImportLinks }: ExportViewProps) 
   const isCombined = selectedDomainFilter === 'all';
 
   const currentCode = useMemo(() => {
-    if (selectedTab === '404') return generate404Html(scopedLinks, scopedSettings);
+    if (selectedTab === '404') return generate404Html(scopedLinks, scopedSettings, { workerUrl });
     if (selectedTab === 'links') {
       return generateLinksJson(scopedLinks, scopedSettings, { combineAllDomains: isCombined });
     }
-    if (selectedTab === 'index') return generateRootIndexHtml(scopedLinks, scopedSettings);
+    if (selectedTab === 'index') {
+      return generateRootIndexHtml(scopedLinks, scopedSettings, { workerUrl });
+    }
     if (selectedTab === 'slug' && selectedLink) {
       return generateStaticSlugHtml(selectedLink, scopedSettings);
     }
     return '// Pilih atau aktifkan minimal 1 short link untuk domain ini terlebih dahulu.';
-  }, [selectedTab, scopedLinks, scopedSettings, selectedLink, isCombined]);
+  }, [selectedTab, scopedLinks, scopedSettings, selectedLink, isCombined, workerUrl]);
 
   const currentFileName = useMemo(() => {
     if (selectedTab === '404') return '404.html';
@@ -125,6 +128,7 @@ export function ExportView({ links, settings, onImportLinks }: ExportViewProps) 
     try {
       const blob = await exportGitHubPagesZip(scopedLinks, scopedSettings, {
         combineAllDomains: isCombined,
+        workerUrl,
       });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -141,7 +145,7 @@ export function ExportView({ links, settings, onImportLinks }: ExportViewProps) 
   const handleDownloadTemplateOnly = async () => {
     setIsZipping(true);
     try {
-      const blob = await exportRedirectTemplateZip(domain, scopedSettings);
+      const blob = await exportRedirectTemplateZip(domain, scopedSettings, { workerUrl });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
