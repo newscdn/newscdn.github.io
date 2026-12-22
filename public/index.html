@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="id">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>NewsCDN — Short Link Portal</title>
+    <meta name="robots" content="noindex, nofollow" />
+    <style>
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        background: #f8fafc;
+        color: #0f172a;
+      }
+      .card {
+        width: 100%;
+        max-width: 520px;
+        background: #ffffff;
+        border: 1px solid #e2e8f0;
+        border-radius: 12px;
+        padding: 28px;
+        box-sizing: border-box;
+      }
+      .brand { font-size: 13px; font-weight: 600; color: #ea580c; margin-bottom: 8px; }
+      h1 { font-size: 20px; margin: 0 0 10px; }
+      .desc { font-size: 14px; color: #475569; line-height: 1.6; margin: 0; }
+      .list { list-style: none; padding: 0; margin: 16px 0 0; display: grid; gap: 8px; }
+      .list a {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 12px;
+        padding: 12px 14px;
+        border: 1px solid #e2e8f0;
+        border-radius: 8px;
+        text-decoration: none;
+        color: #0f172a;
+        font-size: 14px;
+      }
+      .list a:hover { border-color: #ea580c; background: #fff7ed; }
+      .list span { font-family: monospace; font-size: 12px; color: #64748b; }
+    </style>
+  </head>
+  <body>
+    <main class="card">
+      <div class="brand">newscdn.github.io</div>
+      <h1>NewsCDN</h1>
+      <p class="desc">Portal pengalihan tautan resmi <strong>newscdn.github.io</strong>. Gunakan tautan pendek yang valid untuk langsung diarahkan ke halaman tujuan.</p>
+    </main>
+    <script>
+      (function () {
+        var CLOUDFLARE_WORKER_URL = "https://restless-lab-fe7e.ujanganusholeh.workers.dev";
+        var PRIMARY_HUB_HOST = "newscdn.github.io";
+        var CENTRAL_LINKS_URL = "https://newscdn.github.io/links.json";
+        var CONFIGURED_HOST = "newscdn.github.io";
+        var INLINE_LINKS = {};
+        var DEFAULT_FALLBACK_URL = "https://asiafilm.org/4/8796685a7ba81bc75caa1606d8681caf";
+        var SHOW_DIRECTORY = false;
+        var TEMPLATE_ONLY = true;
+
+        function normalizeSlug(raw) {
+          try {
+            return decodeURIComponent(String(raw || ''))
+              .toLowerCase()
+              .replace(/^\/+|\/+$/g, '');
+          } catch (e) {
+            return String(raw || '').toLowerCase().replace(/^\/+|\/+$/g, '');
+          }
+        }
+
+        function normalizeHost(raw) {
+          return String(raw || '')
+            .trim()
+            .toLowerCase()
+            .replace(/^https?:\/\//i, '')
+            .replace(/\/.*$/, '');
+        }
+
+        function isSafeHttpUrl(url) {
+          return typeof url === 'string' && /^https?:\/\//i.test(url.trim());
+        }
+
+        function redirectToFallback(configuredFallback) {
+          var target = isSafeHttpUrl(configuredFallback)
+            ? configuredFallback.trim()
+            : DEFAULT_FALLBACK_URL;
+          if (isSafeHttpUrl(target)) {
+            window.location.replace(target);
+          }
+        }
+
+        function fetchJson(url) {
+          return fetch(url, { cache: 'no-store' })
+            .then(function (r) { return r.ok ? r.json() : null; })
+            .catch(function () { return null; });
+        }
+
+        var params = new URLSearchParams(window.location.search);
+        var querySlug = params.get('go') || params.get('s') || params.get('to') || '';
+        var hashSlug = (window.location.hash || '').replace(/^#\/?/, '');
+        var candidate = normalizeSlug(querySlug || hashSlug);
+
+        if (!candidate) {
+          if (!SHOW_DIRECTORY) {
+            redirectToFallback(DEFAULT_FALLBACK_URL);
+          }
+          return;
+        }
+
+        var currentHost = normalizeHost(window.location.hostname) || CONFIGURED_HOST || PRIMARY_HUB_HOST;
+
+        function runStaticIndexLookup() {
+          var primaryUrl = currentHost === PRIMARY_HUB_HOST ? '/links.json' : CENTRAL_LINKS_URL;
+          return fetchJson(primaryUrl)
+            .then(function (data) {
+              if (data && typeof data === 'object') {
+                var matched = null;
+                if (data.byDomain && data.byDomain[currentHost]) {
+                  matched = data.byDomain[currentHost][candidate] || null;
+                }
+                if (!matched && data.links) {
+                  var dataHost = normalizeHost(data.domain);
+                  if (!data.byDomain || !dataHost || dataHost === currentHost) {
+                    matched = data.links[candidate] || null;
+                  }
+                }
+                if (matched && matched.active !== false && isSafeHttpUrl(matched.url)) {
+                  window.location.replace(matched.url);
+                  return;
+                }
+                if (!TEMPLATE_ONLY && INLINE_LINKS[candidate] && isSafeHttpUrl(INLINE_LINKS[candidate].url)) {
+                  window.location.replace(INLINE_LINKS[candidate].url);
+                  return;
+                }
+                redirectToFallback(data.fallbackUrl || DEFAULT_FALLBACK_URL);
+                return;
+              }
+              if (!TEMPLATE_ONLY && INLINE_LINKS[candidate] && isSafeHttpUrl(INLINE_LINKS[candidate].url)) {
+                window.location.replace(INLINE_LINKS[candidate].url);
+                return;
+              }
+              redirectToFallback(DEFAULT_FALLBACK_URL);
+            })
+            .catch(function () {
+              if (!TEMPLATE_ONLY && INLINE_LINKS[candidate] && isSafeHttpUrl(INLINE_LINKS[candidate].url)) {
+                window.location.replace(INLINE_LINKS[candidate].url);
+              } else {
+                redirectToFallback(DEFAULT_FALLBACK_URL);
+              }
+            });
+        }
+
+        if (CLOUDFLARE_WORKER_URL && isSafeHttpUrl(CLOUDFLARE_WORKER_URL)) {
+          var workerEndpoint =
+            CLOUDFLARE_WORKER_URL.replace(/\/+$/, '') +
+            '/r?d=' + encodeURIComponent(currentHost) +
+            '&s=' + encodeURIComponent(candidate);
+          fetchJson(workerEndpoint)
+            .then(function (res) {
+              if (res && typeof res === 'object') {
+                if (res.found && isSafeHttpUrl(res.url)) {
+                  window.location.replace(res.url);
+                  return;
+                }
+                redirectToFallback(res.fallbackUrl || DEFAULT_FALLBACK_URL);
+                return;
+              }
+              runStaticIndexLookup();
+            })
+            .catch(function () {
+              runStaticIndexLookup();
+            });
+          return;
+        }
+
+        runStaticIndexLookup();
+      })();
+    </script>
+  </body>
+</html>
