@@ -271,7 +271,7 @@ export function SettingsView({
           </div>
 
           <p className="text-[11px] text-slate-500 leading-relaxed">
-            Domain tambahan seperti <span className="font-mono">cdnnews.github.io</span> atau <span className="font-mono">cdnbaru.github.io</span> tidak perlu menginstal dashboard—cukup klik <span className="font-medium text-slate-700">Unduh Template</span>, lalu unggah 3 file di dalamnya (<span className="font-mono">404.html</span>, <span className="font-mono">index.html</span>, <span className="font-mono">.nojekyll</span>) ke repository domain tersebut agar redirect-nya aktif real-time dari dashboard utama ini.
+            Domain tambahan seperti <span className="font-mono">cdnnews.github.io</span> atau <span className="font-mono">cdnbaru.github.io</span> cukup diunggah 1 kali template 3 file (<span className="font-mono">404.html</span>, <span className="font-mono">index.html</span>, <span className="font-mono">.nojekyll</span>) lewat tombol <span className="font-medium text-slate-700">Unduh Template</span>. Setelah itu, semua short link di ketiga domain membaca 1 file <span className="font-mono">https://newscdn.github.io/links.json</span> — <strong>0 kuota Firestore</strong> untuk pengunjung.
           </p>
         </div>
       </section>
