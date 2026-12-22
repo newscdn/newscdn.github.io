@@ -3,6 +3,7 @@ import { DomainSettings, ShortLinkItem } from '../types/shortlink';
 
 const LINKS_STORAGE_KEY = 'newscdn_shortlinks_v1';
 const SETTINGS_STORAGE_KEY = 'newscdn_domain_settings_v1';
+const WORKER_URL_STORAGE_KEY = 'newscdn_cloudflare_worker_url_v1';
 
 export function loadLinks(): ShortLinkItem[] {
   try {
@@ -38,6 +39,27 @@ export function loadSettings(): DomainSettings {
 export function saveSettings(settings: DomainSettings): void {
   try {
     localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+  } catch {
+    // Abaikan jika penyimpanan penuh atau diblokir
+  }
+}
+
+export function loadWorkerUrl(): string {
+  try {
+    return (localStorage.getItem(WORKER_URL_STORAGE_KEY) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+export function saveWorkerUrl(workerUrl: string): void {
+  try {
+    const clean = workerUrl.trim().replace(/\/+$/, '');
+    if (clean) {
+      localStorage.setItem(WORKER_URL_STORAGE_KEY, clean);
+    } else {
+      localStorage.removeItem(WORKER_URL_STORAGE_KEY);
+    }
   } catch {
     // Abaikan jika penyimpanan penuh atau diblokir
   }
