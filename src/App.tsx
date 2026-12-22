@@ -39,8 +39,24 @@ import {
   slugToRedirectDocId,
 } from './firebase';
 import { ActiveView, DomainSettings, ShortLinkItem } from './types/shortlink';
+import {
+  deleteLinkFromD1,
+  normalizeWorkerUrl,
+  syncAllLinksToD1,
+  syncBatchLinksToD1,
+  syncConfigToD1,
+  syncSingleLinkToD1,
+  testWorkerConnection,
+} from './utils/cloudflareSync';
 import { exportGitHubPagesZip, generateLinksJson } from './utils/githubPagesGenerator';
-import { loadLinks, loadSettings, saveLinks, saveSettings } from './utils/storage';
+import {
+  loadLinks,
+  loadSettings,
+  loadWorkerUrl,
+  saveLinks,
+  saveSettings,
+  saveWorkerUrl,
+} from './utils/storage';
 import {
   getFullSlugPath,
   getLinkDomain,
@@ -86,6 +102,7 @@ export default function App() {
 
   const [links, setLinks] = useState<ShortLinkItem[]>(() => loadLinks());
   const [settings, setSettings] = useState<DomainSettings>(() => loadSettings());
+  const [workerUrl, setWorkerUrl] = useState<string>(() => loadWorkerUrl());
 
   const [activeView, setActiveView] = useState<ActiveView>('links');
   const [editingLink, setEditingLink] = useState<ShortLinkItem | null>(null);
@@ -96,7 +113,7 @@ export default function App() {
   const [notice, setNotice] = useState<string | null>(null);
   const [quotaReached, setQuotaReached] = useState(false);
 
-  // Tangani short link mode query (?go=slug) langsung dari file statis links.json (0 kuota Firestore)
+  // Tangani short link mode query (?go=slug) lewat Cloudflare Worker + D1 (jika aktif) atau links.json statis
   useEffect(() => {
     if (!queryRedirectSlug) return;
     let cancelled = false;
@@ -106,11 +123,42 @@ export default function App() {
 
     (async () => {
       const currentHost = normalizeHost(window.location.hostname) || 'newscdn.github.io';
+      let fallbackUrl = DEFAULT_FALLBACK_REDIRECT_URL;
+      const cleanWorker = normalizeWorkerUrl(workerUrl);
+
+      if (cleanWorker) {
+        try {
+          const workerRes = await fetch(
+            `${cleanWorker}/r?d=${encodeURIComponent(currentHost)}&s=${encodeURIComponent(queryRedirectSlug)}`,
+            { cache: 'no-store' }
+          );
+          if (cancelled) return;
+          if (workerRes.ok) {
+            const wJson = await workerRes.json();
+            if (typeof wJson?.fallbackUrl === 'string' && /^https?:\/\//i.test(wJson.fallbackUrl.trim())) {
+              fallbackUrl = wJson.fallbackUrl.trim();
+            }
+            if (wJson?.found && wJson?.url && /^https?:\/\//i.test(String(wJson.url))) {
+              const delayMs = Math.max(0, Number(wJson.delay) || 0) * 1000;
+              if (delayMs <= 0) {
+                window.location.replace(wJson.url);
+              } else {
+                setTimeout(() => window.location.replace(wJson.url), delayMs);
+              }
+              return;
+            }
+            setQueryRedirectStatus('not-found');
+            window.location.replace(fallbackUrl);
+            return;
+          }
+        } catch {
+          // Lanjut ke fallback links.json jika Worker tidak terjangkau
+        }
+      }
       const primaryUrl =
         currentHost === 'newscdn.github.io'
           ? '/links.json'
           : 'https://newscdn.github.io/links.json';
-      let fallbackUrl = DEFAULT_FALLBACK_REDIRECT_URL;
 
       try {
         const res = await fetch(primaryUrl, { cache: 'no-store' });
@@ -152,7 +200,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [queryRedirectSlug]);
+  }, [queryRedirectSlug, workerUrl]);
 
   // Pantau status autentikasi Firebase
   useEffect(() => {
@@ -431,7 +479,24 @@ export default function App() {
       setLinks(nextLinks);
       saveLinks(nextLinks);
       setEditingLink(null);
-      showNotice(`Short link /${cleanDoc.slug} diperbarui. Klik Unduh links.json untuk memperbarui situs live.`);
+      if (workerUrl) {
+        const d1Res = await syncSingleLinkToD1(
+          workerUrl,
+          user,
+          updatedItem,
+          settings,
+          existingItem
+            ? { domainUrl: getLinkDomain(existingItem, settings), slug: existingItem.slug }
+            : undefined
+        );
+        showNotice(
+          d1Res.ok
+            ? `Short link /${cleanDoc.slug} diperbarui & langsung aktif di Cloudflare D1.`
+            : `Short link /${cleanDoc.slug} tersimpan lokal, tapi gagal sync D1 (${d1Res.error}).`
+        );
+      } else {
+        showNotice(`Short link /${cleanDoc.slug} diperbarui. Klik Unduh links.json untuk memperbarui situs live.`);
+      }
     } else {
       const newId = `lnk-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const newItem: ShortLinkItem = {
@@ -479,7 +544,16 @@ export default function App() {
       setLinks(nextLinks);
       saveLinks(nextLinks);
       const cleanHost = cleanDoc.linkDomain.replace(/^https?:\/\//, '');
-      showNotice(`Short link ${cleanHost}/${cleanDoc.slug} dibuat. Klik Unduh links.json lalu unggah ke repo utama.`);
+      if (workerUrl) {
+        const d1Res = await syncSingleLinkToD1(workerUrl, user, newItem, settings);
+        showNotice(
+          d1Res.ok
+            ? `Short link ${cleanHost}/${cleanDoc.slug} langsung aktif di Cloudflare D1!`
+            : `Short link dibuat, tapi gagal sync D1 (${d1Res.error}).`
+        );
+      } else {
+        showNotice(`Short link ${cleanHost}/${cleanDoc.slug} dibuat. Klik Unduh links.json lalu unggah ke repo utama.`);
+      }
     }
   };
 
@@ -538,7 +612,16 @@ export default function App() {
     setLinks(nextLinks);
     saveLinks(nextLinks);
     const batchHost = (newItems[0]?.linkDomain || settings.baseDomain).replace(/^https?:\/\//, '');
-    showNotice(`${newItems.length} short link (${batchHost}) dibuat. Klik Unduh links.json untuk mempublikasikan.`);
+    if (workerUrl) {
+      const d1Res = await syncBatchLinksToD1(workerUrl, user, newItems, settings);
+      showNotice(
+        d1Res.ok
+          ? `${newItems.length} short link (${batchHost}) langsung aktif di Cloudflare D1!`
+          : `${newItems.length} link tersimpan lokal, tapi gagal sync D1 (${d1Res.error}).`
+      );
+    } else {
+      showNotice(`${newItems.length} short link (${batchHost}) dibuat. Klik Unduh links.json untuk mempublikasikan.`);
+    }
   };
 
   const handleDeleteLink = async (id: string) => {
@@ -579,7 +662,16 @@ export default function App() {
       setEditingLink(null);
     }
     if (target) {
-      showNotice(`Short link /${target.slug} dihapus. Klik Unduh links.json untuk menyinkronkan.`);
+      if (workerUrl) {
+        const d1Res = await deleteLinkFromD1(workerUrl, user, target, settings);
+        showNotice(
+          d1Res.ok
+            ? `Short link /${target.slug} dihapus dari Cloudflare D1.`
+            : `Short link /${target.slug} dihapus lokal, gagal hapus di D1 (${d1Res.error}).`
+        );
+      } else {
+        showNotice(`Short link /${target.slug} dihapus. Klik Unduh links.json untuk menyinkronkan.`);
+      }
     }
   };
 
@@ -625,13 +717,20 @@ export default function App() {
       }
     }
 
-    const nextLinks = links.map((item) =>
-      item.id === id
-        ? { ...item, active: nextActive, updatedAt: new Date().toISOString() }
-        : item
-    );
+    const updatedTarget: ShortLinkItem = {
+      ...target,
+      active: nextActive,
+      updatedAt: new Date().toISOString(),
+    };
+    const nextLinks = links.map((item) => (item.id === id ? updatedTarget : item));
     setLinks(nextLinks);
     saveLinks(nextLinks);
+    if (workerUrl) {
+      const d1Res = await syncSingleLinkToD1(workerUrl, user, updatedTarget, settings);
+      if (!d1Res.ok) {
+        showNotice(`Status diubah lokal, gagal sync D1 (${d1Res.error}).`);
+      }
+    }
   };
 
   const handleImportLinks = async (imported: ShortLinkItem[]) => {
@@ -715,7 +814,16 @@ export default function App() {
     const nextLinks = Array.from(byKey.values());
     setLinks(nextLinks);
     saveLinks(nextLinks);
-    showNotice(`${imported.length} tautan berhasil digabungkan. Klik Unduh links.json untuk mempublikasikan.`);
+    if (workerUrl) {
+      const d1Res = await syncBatchLinksToD1(workerUrl, user, mergedToSave, settings);
+      showNotice(
+        d1Res.ok
+          ? `${imported.length} tautan digabungkan & langsung disinkronkan ke Cloudflare D1.`
+          : `${imported.length} tautan digabungkan lokal, tapi gagal sync D1 (${d1Res.error}).`
+      );
+    } else {
+      showNotice(`${imported.length} tautan berhasil digabungkan. Klik Unduh links.json untuk mempublikasikan.`);
+    }
   };
 
   const handleSaveSettings = async (next: DomainSettings) => {
@@ -786,7 +894,31 @@ export default function App() {
 
     setSettings(normalizedNext);
     saveSettings(normalizedNext);
-    showNotice('Pengaturan domain berhasil disimpan.');
+    if (workerUrl) {
+      if (prefixChanged) {
+        await syncAllLinksToD1(workerUrl, user, links, normalizedNext);
+      } else {
+        await syncConfigToD1(workerUrl, user, normalizedNext);
+      }
+      showNotice('Pengaturan domain disimpan & disinkronkan ke Cloudflare D1.');
+    } else {
+      showNotice('Pengaturan domain berhasil disimpan.');
+    }
+  };
+
+  const handleSaveWorkerUrl = (nextUrl: string) => {
+    const clean = normalizeWorkerUrl(nextUrl);
+    setWorkerUrl(clean);
+    saveWorkerUrl(clean);
+  };
+
+  const handleTestWorker = async (targetUrl: string) => {
+    return testWorkerConnection(targetUrl, user);
+  };
+
+  const handleSyncAllToD1 = async (targetUrl: string) => {
+    if (!user) return { ok: false, error: 'Belum login.' };
+    return syncAllLinksToD1(targetUrl, user, links, settings);
   };
 
   const handleAddDomain = async (domainUrl: string): Promise<string | null> => {
@@ -893,6 +1025,7 @@ export default function App() {
       const defaultLinks = links.filter((l) => getLinkDomain(l, settings) === defaultDomain);
       const blob = await exportGitHubPagesZip(defaultLinks, settings, {
         combineAllDomains: defaultDomain === 'https://newscdn.github.io',
+        workerUrl,
       });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -1013,7 +1146,10 @@ export default function App() {
               role="alert"
               className="bg-amber-50 border border-amber-300 text-amber-950 text-xs px-4 py-3 rounded-lg leading-relaxed"
             >
-              <strong>Mode Offline (Kuota Firestore Harian Penuh):</strong> Data yang tampil diambil dari penyimpanan browser lokal. Perubahan Anda tetap aman di browser ini dan dapat langsung diekspor dengan tombol <strong>Unduh links.json</strong> (0 kuota Firestore untuk pengunjung). Kuota database cloud otomatis di-reset sekitar pukul 15:00 WIB.
+              <strong>Mode Offline Firestore (Kuota Harian Penuh):</strong>{' '}
+              {workerUrl
+                ? 'Jangan khawatir — Cloudflare Workers + D1 Anda tetap aktif sehingga setiap link baru yang Anda buat tetap langsung aktif secara real-time di semua domain tanpa kuota Firestore.'
+                : 'Data yang tampil diambil dari penyimpanan browser lokal. Aktifkan Cloudflare Workers + D1 di menu Pengaturan Domain agar setiap link baru langsung aktif otomatis tanpa kuota Firestore.'}
             </div>
           )}
 
@@ -1100,6 +1236,7 @@ export default function App() {
             <ExportView
               links={links}
               settings={settings}
+              workerUrl={workerUrl}
               onImportLinks={handleImportLinks}
             />
           )}
@@ -1117,6 +1254,11 @@ export default function App() {
             <SettingsView
               settings={settings}
               userEmail={user?.email || ''}
+              workerUrl={workerUrl}
+              totalLinks={links.length}
+              onSaveWorkerUrl={handleSaveWorkerUrl}
+              onTestWorker={handleTestWorker}
+              onSyncAllToD1={handleSyncAllToD1}
               onSaveSettings={handleSaveSettings}
               onResetSampleData={handleResetSampleData}
               onLogout={handleLogout}
