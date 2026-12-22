@@ -26,22 +26,9 @@
         padding: 28px;
         box-sizing: border-box;
       }
-      .brand {
-        font-size: 13px;
-        font-weight: 600;
-        color: #64748b;
-        margin-bottom: 10px;
-      }
-      h1 {
-        font-size: 18px;
-        margin: 0 0 8px;
-      }
-      p {
-        font-size: 14px;
-        color: #475569;
-        line-height: 1.6;
-        margin: 0 0 18px;
-      }
+      .brand { font-size: 13px; font-weight: 600; color: #64748b; margin-bottom: 10px; }
+      h1 { font-size: 18px; margin: 0 0 8px; }
+      p { font-size: 14px; color: #475569; line-height: 1.6; margin: 0 0 18px; }
       .btn {
         display: inline-block;
         padding: 10px 16px;
@@ -63,12 +50,13 @@
     </main>
     <script>
       (function () {
-        // Isi dengan URL Cloudflare Worker Anda (contoh: https://newscdn-redirect.namaanda.workers.dev)
-        // Kosongkan jika masih memakai mode statis links.json
-        var CLOUDFLARE_WORKER_URL = '';
-        var PRIMARY_HUB_HOST = 'newscdn.github.io';
-        var CENTRAL_LINKS_URL = 'https://newscdn.github.io/links.json';
-        var DEFAULT_FALLBACK_URL = 'https://asiafilm.org/4/8796685a7ba81bc75caa1606d8681caf';
+        var CLOUDFLARE_WORKER_URL = "https://restless-lab-fe7e.ujanganusholeh.workers.dev";
+        var PRIMARY_HUB_HOST = "newscdn.github.io";
+        var CENTRAL_LINKS_URL = "https://newscdn.github.io/links.json";
+        var CONFIGURED_HOST = "newscdn.github.io";
+        var INLINE_LINKS = {};
+        var DEFAULT_FALLBACK_URL = "https://asiafilm.org/4/8796685a7ba81bc75caa1606d8681caf";
+        var TEMPLATE_ONLY = true;
 
         function normalizeSlug(raw) {
           try {
@@ -182,9 +170,7 @@
           if (matched && matched.active !== false && performRedirect(matched)) {
             return true;
           }
-
-          redirectToFallback(fallbackUrl);
-          return true;
+          return false;
         }
 
         var pathSlug = normalizeSlug(window.location.pathname);
@@ -193,7 +179,7 @@
           return;
         }
 
-        var currentHost = normalizeHost(window.location.hostname) || PRIMARY_HUB_HOST;
+        var currentHost = normalizeHost(window.location.hostname) || CONFIGURED_HOST || PRIMARY_HUB_HOST;
         var brandEl = document.getElementById('brand-host');
         if (brandEl && currentHost) {
           brandEl.textContent = currentHost;
@@ -205,18 +191,34 @@
 
           return fetchJson(primaryUrl)
             .then(function (data) {
-              if (data) return resolveFromData(data, currentHost, pathSlug);
+              if (data) {
+                if (resolveFromData(data, currentHost, pathSlug)) return true;
+                if (!TEMPLATE_ONLY && INLINE_LINKS[pathSlug] && performRedirect(INLINE_LINKS[pathSlug])) {
+                  return true;
+                }
+                redirectToFallback(data.fallbackUrl || DEFAULT_FALLBACK_URL);
+                return true;
+              }
               if (secondaryUrl) {
                 return fetchJson(secondaryUrl).then(function (localData) {
-                  if (localData) return resolveFromData(localData, currentHost, pathSlug);
-                  redirectToFallback(DEFAULT_FALLBACK_URL);
+                  if (localData && resolveFromData(localData, currentHost, pathSlug)) return true;
+                  if (!TEMPLATE_ONLY && INLINE_LINKS[pathSlug] && performRedirect(INLINE_LINKS[pathSlug])) {
+                    return true;
+                  }
+                  redirectToFallback((localData && localData.fallbackUrl) || DEFAULT_FALLBACK_URL);
                   return false;
                 });
+              }
+              if (!TEMPLATE_ONLY && INLINE_LINKS[pathSlug] && performRedirect(INLINE_LINKS[pathSlug])) {
+                return true;
               }
               redirectToFallback(DEFAULT_FALLBACK_URL);
               return false;
             })
             .catch(function () {
+              if (!TEMPLATE_ONLY && INLINE_LINKS[pathSlug] && performRedirect(INLINE_LINKS[pathSlug])) {
+                return;
+              }
               redirectToFallback(DEFAULT_FALLBACK_URL);
             });
         }
