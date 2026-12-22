@@ -11,7 +11,7 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { FolderArchive, Menu } from 'lucide-react';
+import { Download, FolderArchive, Menu } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AuthGate } from './components/AuthGate';
 import { ExportView } from './components/ExportView';
@@ -33,12 +33,13 @@ import {
   checkIsOwnerAccount,
   db,
   handleFirestoreError,
+  isQuotaExceededError,
   sanitizeDomainSettingsDoc,
   sanitizeShortLinkDoc,
   slugToRedirectDocId,
 } from './firebase';
 import { ActiveView, DomainSettings, ShortLinkItem } from './types/shortlink';
-import { exportGitHubPagesZip } from './utils/githubPagesGenerator';
+import { exportGitHubPagesZip, generateLinksJson } from './utils/githubPagesGenerator';
 import { loadLinks, loadSettings, saveLinks, saveSettings } from './utils/storage';
 import {
   getFullSlugPath,
@@ -93,68 +94,58 @@ export default function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [quotaReached, setQuotaReached] = useState(false);
 
-  // Tangani short link mode query (?go=slug) tanpa meminta login
+  // Tangani short link mode query (?go=slug) langsung dari file statis links.json (0 kuota Firestore)
   useEffect(() => {
     if (!queryRedirectSlug) return;
     let cancelled = false;
 
+    const normalizeHost = (raw: string) =>
+      raw.trim().toLowerCase().replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
+
     (async () => {
+      const currentHost = normalizeHost(window.location.hostname) || 'newscdn.github.io';
+      const primaryUrl =
+        currentHost === 'newscdn.github.io'
+          ? '/links.json'
+          : 'https://newscdn.github.io/links.json';
+      let fallbackUrl = DEFAULT_FALLBACK_REDIRECT_URL;
+
       try {
-        const scopedId = slugToRedirectDocId(
-          buildScopedRedirectKey(window.location.origin, queryRedirectSlug)
-        );
-        const legacyId = slugToRedirectDocId(queryRedirectSlug);
-        let snap = await getDoc(doc(db, 'redirects', scopedId));
-        if (!snap.exists() && legacyId !== scopedId) {
-          snap = await getDoc(doc(db, 'redirects', legacyId));
-        }
+        const res = await fetch(primaryUrl, { cache: 'no-store' });
         if (cancelled) return;
-        if (snap.exists()) {
-          const data = snap.data();
-          if (data?.active !== false && typeof data?.targetUrl === 'string' && data.targetUrl) {
-            const delayMs = Math.max(0, Number(data.delaySeconds) || 0) * 1000;
+        if (res.ok) {
+          const json = await res.json();
+          if (typeof json?.fallbackUrl === 'string' && /^https?:\/\//i.test(json.fallbackUrl.trim())) {
+            fallbackUrl = json.fallbackUrl.trim();
+          }
+          let entry = json?.byDomain?.[currentHost]?.[queryRedirectSlug];
+          if (!entry && json?.links) {
+            const dataHost = normalizeHost(String(json?.domain || ''));
+            if (!json?.byDomain || !dataHost || dataHost === currentHost) {
+              entry = json.links[queryRedirectSlug];
+            }
+          }
+          if (entry?.url && entry?.active !== false && /^https?:\/\//i.test(String(entry.url))) {
+            const delayMs = Math.max(0, Number(entry.delay) || 0) * 1000;
             if (delayMs <= 0) {
-              window.location.replace(data.targetUrl);
+              window.location.replace(entry.url);
             } else {
               setTimeout(() => {
-                window.location.replace(data.targetUrl);
+                window.location.replace(entry.url);
               }, delayMs);
             }
             return;
           }
         }
       } catch {
-        // Fallback ke links.json jika tersedia
+        // Abaikan jika links.json belum tersedia
       }
 
-      try {
-        const res = await fetch('/links.json', { cache: 'no-store' });
-        if (res.ok) {
-          const json = await res.json();
-          const entry = json?.links?.[queryRedirectSlug];
-          if (entry?.url && entry?.active !== false) {
-            window.location.replace(entry.url);
-            return;
-          }
-        }
-      } catch {
-        // Abaikan jika links.json tidak ada
-      }
-
-      try {
-        const configSnap = await getDoc(doc(db, 'publicConfig', 'site'));
-        if (cancelled) return;
-        const configured = configSnap.exists() ? configSnap.data()?.fallbackUrl : '';
-        const target =
-          typeof configured === 'string' && /^https?:\/\//i.test(configured.trim())
-            ? configured.trim()
-            : DEFAULT_FALLBACK_REDIRECT_URL;
-        window.location.replace(target);
-        return;
-      } catch {
-        window.location.replace(DEFAULT_FALLBACK_REDIRECT_URL);
-        return;
+      if (!cancelled) {
+        setQueryRedirectStatus('not-found');
+        window.location.replace(fallbackUrl);
       }
     })();
 
@@ -303,7 +294,11 @@ export default function App() {
           saveLinks(fetchedLinks);
         }
       } catch (err) {
-        handleFirestoreError(err, OperationType.LIST, 'links');
+        if (isQuotaExceededError(err)) {
+          setQuotaReached(true);
+        } else {
+          handleFirestoreError(err, OperationType.LIST, 'links');
+        }
       } finally {
         if (!cancelled) {
           setWorkspaceLoading(false);
@@ -425,14 +420,18 @@ export default function App() {
         }
         await batch.commit();
       } catch (err) {
-        handleFirestoreError(err, OperationType.UPDATE, `links/${editingId}`);
+        if (isQuotaExceededError(err)) {
+          setQuotaReached(true);
+        } else {
+          handleFirestoreError(err, OperationType.UPDATE, `links/${editingId}`);
+        }
       }
 
       const nextLinks = links.map((item) => (item.id === editingId ? updatedItem : item));
       setLinks(nextLinks);
       saveLinks(nextLinks);
       setEditingLink(null);
-      showNotice(`Short link /${cleanDoc.slug} berhasil diperbarui.`);
+      showNotice(`Short link /${cleanDoc.slug} diperbarui. Klik Unduh links.json untuk memperbarui situs live.`);
     } else {
       const newId = `lnk-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const newItem: ShortLinkItem = {
@@ -469,14 +468,18 @@ export default function App() {
         }
         await batch.commit();
       } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, `links/${cleanDoc.id}`);
+        if (isQuotaExceededError(err)) {
+          setQuotaReached(true);
+        } else {
+          handleFirestoreError(err, OperationType.CREATE, `links/${cleanDoc.id}`);
+        }
       }
 
       const nextLinks = [newItem, ...links];
       setLinks(nextLinks);
       saveLinks(nextLinks);
       const cleanHost = cleanDoc.linkDomain.replace(/^https?:\/\//, '');
-      showNotice(`Short link ${cleanHost}/${cleanDoc.slug} berhasil dibuat.`);
+      showNotice(`Short link ${cleanHost}/${cleanDoc.slug} dibuat. Klik Unduh links.json lalu unggah ke repo utama.`);
     }
   };
 
@@ -524,14 +527,18 @@ export default function App() {
         await batch.commit();
       }
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'links');
+      if (isQuotaExceededError(err)) {
+        setQuotaReached(true);
+      } else {
+        handleFirestoreError(err, OperationType.WRITE, 'links');
+      }
     }
 
     const nextLinks = [...newItems, ...links];
     setLinks(nextLinks);
     saveLinks(nextLinks);
     const batchHost = (newItems[0]?.linkDomain || settings.baseDomain).replace(/^https?:\/\//, '');
-    showNotice(`${newItems.length} short link (${batchHost}) berhasil dibuat sekaligus.`);
+    showNotice(`${newItems.length} short link (${batchHost}) dibuat. Klik Unduh links.json untuk mempublikasikan.`);
   };
 
   const handleDeleteLink = async (id: string) => {
@@ -558,7 +565,11 @@ export default function App() {
       }
       await batch.commit();
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `links/${id}`);
+      if (isQuotaExceededError(err)) {
+        setQuotaReached(true);
+      } else {
+        handleFirestoreError(err, OperationType.DELETE, `links/${id}`);
+      }
     }
 
     const nextLinks = links.filter((item) => item.id !== id);
@@ -568,7 +579,7 @@ export default function App() {
       setEditingLink(null);
     }
     if (target) {
-      showNotice(`Short link /${target.slug} dihapus.`);
+      showNotice(`Short link /${target.slug} dihapus. Klik Unduh links.json untuk menyinkronkan.`);
     }
   };
 
@@ -607,7 +618,11 @@ export default function App() {
       }
       await batch.commit();
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `links/${id}`);
+      if (isQuotaExceededError(err)) {
+        setQuotaReached(true);
+      } else {
+        handleFirestoreError(err, OperationType.UPDATE, `links/${id}`);
+      }
     }
 
     const nextLinks = links.map((item) =>
@@ -690,13 +705,17 @@ export default function App() {
         await batch.commit();
       }
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'links');
+      if (isQuotaExceededError(err)) {
+        setQuotaReached(true);
+      } else {
+        handleFirestoreError(err, OperationType.WRITE, 'links');
+      }
     }
 
     const nextLinks = Array.from(byKey.values());
     setLinks(nextLinks);
     saveLinks(nextLinks);
-    showNotice(`${imported.length} tautan berhasil digabungkan ke database.`);
+    showNotice(`${imported.length} tautan berhasil digabungkan. Klik Unduh links.json untuk mempublikasikan.`);
   };
 
   const handleSaveSettings = async (next: DomainSettings) => {
@@ -758,7 +777,11 @@ export default function App() {
 
       await batch.commit();
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'settings/domain');
+      if (isQuotaExceededError(err)) {
+        setQuotaReached(true);
+      } else {
+        handleFirestoreError(err, OperationType.WRITE, 'settings/domain');
+      }
     }
 
     setSettings(normalizedNext);
@@ -836,7 +859,11 @@ export default function App() {
       }
       await batch.commit();
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'links');
+      if (isQuotaExceededError(err)) {
+        setQuotaReached(true);
+      } else {
+        handleFirestoreError(err, OperationType.WRITE, 'links');
+      }
     }
 
     setLinks(INITIAL_LINKS);
@@ -847,12 +874,26 @@ export default function App() {
     showNotice('Data contoh awal dan pengaturan domain dipulihkan.');
   };
 
+  const handleQuickExportLinksJson = () => {
+    const jsonContent = generateLinksJson(links, settings, { combineAllDomains: true });
+    const blob = new Blob([jsonContent], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'links.json';
+    a.click();
+    URL.revokeObjectURL(url);
+    showNotice('File links.json gabungan berhasil diunduh. Unggah ke root repo newscdn/newscdn.github.io.');
+  };
+
   const handleQuickExportZip = async () => {
     setIsExporting(true);
     try {
       const defaultDomain = sanitizeDomain(settings.baseDomain);
       const defaultLinks = links.filter((l) => getLinkDomain(l, settings) === defaultDomain);
-      const blob = await exportGitHubPagesZip(defaultLinks, settings);
+      const blob = await exportGitHubPagesZip(defaultLinks, settings, {
+        combineAllDomains: defaultDomain === 'https://newscdn.github.io',
+      });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -944,18 +985,38 @@ export default function App() {
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={handleQuickExportZip}
-            disabled={isExporting}
-            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
-          >
-            <FolderArchive className="w-3.5 h-3.5" />
-            <span>{isExporting ? 'Menyiapkan...' : 'Unduh Paket ZIP'}</span>
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleQuickExportLinksJson}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-orange-600 rounded-lg hover:bg-orange-700 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Unduh links.json</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleQuickExportZip}
+              disabled={isExporting}
+              className="hidden sm:inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
+            >
+              <FolderArchive className="w-3.5 h-3.5" />
+              <span>{isExporting ? 'Menyiapkan...' : 'Unduh Paket ZIP'}</span>
+            </button>
+          </div>
         </header>
 
         <main className="flex-1 px-4 sm:px-6 lg:px-8 py-6 max-w-[1200px] w-full mx-auto space-y-6">
+          {quotaReached && (
+            <div
+              role="alert"
+              className="bg-amber-50 border border-amber-300 text-amber-950 text-xs px-4 py-3 rounded-lg leading-relaxed"
+            >
+              <strong>Mode Offline (Kuota Firestore Harian Penuh):</strong> Data yang tampil diambil dari penyimpanan browser lokal. Perubahan Anda tetap aman di browser ini dan dapat langsung diekspor dengan tombol <strong>Unduh links.json</strong> (0 kuota Firestore untuk pengunjung). Kuota database cloud otomatis di-reset sekitar pukul 15:00 WIB.
+            </div>
+          )}
+
           {notice && (
             <div
               role="status"
