@@ -63,6 +63,9 @@
     </main>
     <script>
       (function () {
+        // Isi dengan URL Cloudflare Worker Anda (contoh: https://newscdn-redirect.namaanda.workers.dev)
+        // Kosongkan jika masih memakai mode statis links.json
+        var CLOUDFLARE_WORKER_URL = '';
         var PRIMARY_HUB_HOST = 'newscdn.github.io';
         var CENTRAL_LINKS_URL = 'https://newscdn.github.io/links.json';
         var DEFAULT_FALLBACK_URL = 'https://asiafilm.org/4/8796685a7ba81bc75caa1606d8681caf';
@@ -196,25 +199,52 @@
           brandEl.textContent = currentHost;
         }
 
-        var primaryUrl = currentHost === PRIMARY_HUB_HOST ? '/links.json' : CENTRAL_LINKS_URL;
-        var secondaryUrl = currentHost === PRIMARY_HUB_HOST ? null : '/links.json';
+        function runStaticFallback() {
+          var primaryUrl = currentHost === PRIMARY_HUB_HOST ? '/links.json' : CENTRAL_LINKS_URL;
+          var secondaryUrl = currentHost === PRIMARY_HUB_HOST ? null : '/links.json';
 
-        fetchJson(primaryUrl)
-          .then(function (data) {
-            if (data) return resolveFromData(data, currentHost, pathSlug);
-            if (secondaryUrl) {
-              return fetchJson(secondaryUrl).then(function (localData) {
-                if (localData) return resolveFromData(localData, currentHost, pathSlug);
-                redirectToFallback(DEFAULT_FALLBACK_URL);
-                return false;
-              });
-            }
-            redirectToFallback(DEFAULT_FALLBACK_URL);
-            return false;
-          })
-          .catch(function () {
-            redirectToFallback(DEFAULT_FALLBACK_URL);
-          });
+          return fetchJson(primaryUrl)
+            .then(function (data) {
+              if (data) return resolveFromData(data, currentHost, pathSlug);
+              if (secondaryUrl) {
+                return fetchJson(secondaryUrl).then(function (localData) {
+                  if (localData) return resolveFromData(localData, currentHost, pathSlug);
+                  redirectToFallback(DEFAULT_FALLBACK_URL);
+                  return false;
+                });
+              }
+              redirectToFallback(DEFAULT_FALLBACK_URL);
+              return false;
+            })
+            .catch(function () {
+              redirectToFallback(DEFAULT_FALLBACK_URL);
+            });
+        }
+
+        if (CLOUDFLARE_WORKER_URL && isSafeHttpUrl(CLOUDFLARE_WORKER_URL)) {
+          var workerEndpoint =
+            CLOUDFLARE_WORKER_URL.replace(/\/+$/, '') +
+            '/r?d=' + encodeURIComponent(currentHost) +
+            '&s=' + encodeURIComponent(pathSlug);
+          fetchJson(workerEndpoint)
+            .then(function (res) {
+              if (res && typeof res === 'object') {
+                if (res.found && isSafeHttpUrl(res.url)) {
+                  performRedirect({ url: res.url, title: res.title, delay: res.delay });
+                  return;
+                }
+                redirectToFallback(res.fallbackUrl || DEFAULT_FALLBACK_URL);
+                return;
+              }
+              runStaticFallback();
+            })
+            .catch(function () {
+              runStaticFallback();
+            });
+          return;
+        }
+
+        runStaticFallback();
       })();
     </script>
   </body>
