@@ -11,6 +11,7 @@ export type RedirectMode = 'folder-200' | '404-router' | 'query-param';
 export interface ShortLinkItem {
   id: string;
   slug: string;
+  linkDomain?: string;
   baseUrl: string;
   targetUrl: string;
   title: string;
@@ -29,6 +30,7 @@ export interface ShortLinkItem {
 
 export interface DomainSettings {
   baseDomain: string;
+  domains: string[];
   pathPrefix: string;
   preferredMode: RedirectMode;
   rootFallbackUrl: string;
