@@ -41,9 +41,7 @@ export function ExportView({ links, settings, onImportLinks }: ExportViewProps) 
     () => normalizeDomainList(settings.domains, settings.baseDomain),
     [settings.domains, settings.baseDomain]
   );
-  const [selectedDomainFilter, setSelectedDomainFilter] = useState<string>(() =>
-    sanitizeDomain(settings.baseDomain)
-  );
+  const [selectedDomainFilter, setSelectedDomainFilter] = useState<string>('all');
 
   useEffect(() => {
     if (selectedDomainFilter !== 'all' && !domainOptions.includes(selectedDomainFilter)) {
@@ -87,15 +85,19 @@ export function ExportView({ links, settings, onImportLinks }: ExportViewProps) 
   const selectedLink =
     activeLinks.find((l) => l.id === selectedSlugId) ?? activeLinks[0] ?? null;
 
+  const isCombined = selectedDomainFilter === 'all';
+
   const currentCode = useMemo(() => {
     if (selectedTab === '404') return generate404Html(scopedLinks, scopedSettings);
-    if (selectedTab === 'links') return generateLinksJson(scopedLinks, scopedSettings);
+    if (selectedTab === 'links') {
+      return generateLinksJson(scopedLinks, scopedSettings, { combineAllDomains: isCombined });
+    }
     if (selectedTab === 'index') return generateRootIndexHtml(scopedLinks, scopedSettings);
     if (selectedTab === 'slug' && selectedLink) {
       return generateStaticSlugHtml(selectedLink, scopedSettings);
     }
     return '// Pilih atau aktifkan minimal 1 short link untuk domain ini terlebih dahulu.';
-  }, [selectedTab, scopedLinks, scopedSettings, selectedLink]);
+  }, [selectedTab, scopedLinks, scopedSettings, selectedLink, isCombined]);
 
   const currentFileName = useMemo(() => {
     if (selectedTab === '404') return '404.html';
@@ -107,10 +109,23 @@ export function ExportView({ links, settings, onImportLinks }: ExportViewProps) 
     return 'index.html';
   }, [selectedTab, selectedLink, scopedSettings]);
 
+  const handleDownloadCentralLinksJson = () => {
+    const content = generateLinksJson(links, settings, { combineAllDomains: true });
+    const blob = new Blob([content], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'links.json';
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   const handleDownloadZip = async () => {
     setIsZipping(true);
     try {
-      const blob = await exportGitHubPagesZip(scopedLinks, scopedSettings);
+      const blob = await exportGitHubPagesZip(scopedLinks, scopedSettings, {
+        combineAllDomains: isCombined,
+      });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -164,50 +179,63 @@ export function ExportView({ links, settings, onImportLinks }: ExportViewProps) 
   const parseAndImportJson = (rawText: string) => {
     try {
       const parsed = JSON.parse(rawText);
+      const hasByDomain = parsed?.byDomain && typeof parsed.byDomain === 'object';
       const rawMap = parsed?.links;
-      if (!rawMap || typeof rawMap !== 'object') {
+      if (!hasByDomain && (!rawMap || typeof rawMap !== 'object')) {
         setImportMessage({
           type: 'err',
-          text: 'Format JSON tidak valid. Pastikan file memiliki properti "links".',
+          text: 'Format JSON tidak valid. Pastikan file memiliki properti "byDomain" atau "links".',
         });
         return;
       }
 
       const now = new Date().toISOString();
       const prefix = sanitizeSlug(scopedSettings.pathPrefix);
-      const importedDomain = isValidHttpUrl(String(parsed?.domain || ''))
+      const fallbackDomain = isValidHttpUrl(String(parsed?.domain || ''))
         ? sanitizeDomain(String(parsed.domain))
         : domain;
       const items: ShortLinkItem[] = [];
 
-      for (const [rawSlug, entry] of Object.entries(rawMap as Record<string, any>)) {
-        const targetUrl = String(entry?.url || '').trim();
-        if (!isValidHttpUrl(targetUrl)) continue;
-        let cleanSlug = sanitizeSlug(rawSlug);
-        if (prefix && cleanSlug.startsWith(`${prefix}/`)) {
-          cleanSlug = cleanSlug.slice(prefix.length + 1);
-        }
-        if (!cleanSlug) continue;
+      const pushMap = (entries: Record<string, any>, targetDomain: string) => {
+        for (const [rawSlug, entry] of Object.entries(entries)) {
+          const targetUrl = String(entry?.url || '').trim();
+          if (!isValidHttpUrl(targetUrl)) continue;
+          let cleanSlug = sanitizeSlug(rawSlug);
+          if (prefix && cleanSlug.startsWith(`${prefix}/`)) {
+            cleanSlug = cleanSlug.slice(prefix.length + 1);
+          }
+          if (!cleanSlug) continue;
 
-        items.push({
-          id: `imp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          slug: cleanSlug,
-          linkDomain: importedDomain,
-          baseUrl: targetUrl,
-          targetUrl,
-          title: String(entry?.title || cleanSlug),
-          description: String(entry?.description || ''),
-          platform: entry?.platform || detectPlatform(targetUrl),
-          category: 'Umum',
-          delaySeconds: Number(entry?.delay) || 0,
-          active: entry?.active !== false,
-          utmSource: '',
-          utmMedium: '',
-          utmCampaign: '',
-          shopeeSubId: '',
-          createdAt: now,
-          updatedAt: now,
-        });
+          items.push({
+            id: `imp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            slug: cleanSlug,
+            linkDomain: targetDomain,
+            baseUrl: targetUrl,
+            targetUrl,
+            title: String(entry?.title || cleanSlug),
+            description: String(entry?.description || ''),
+            platform: entry?.platform || detectPlatform(targetUrl),
+            category: 'Umum',
+            delaySeconds: Number(entry?.delay) || 0,
+            active: entry?.active !== false,
+            utmSource: '',
+            utmMedium: '',
+            utmCampaign: '',
+            shopeeSubId: '',
+            createdAt: now,
+            updatedAt: now,
+          });
+        }
+      };
+
+      if (hasByDomain) {
+        for (const [hostKey, domainEntries] of Object.entries(parsed.byDomain as Record<string, any>)) {
+          if (domainEntries && typeof domainEntries === 'object') {
+            pushMap(domainEntries, sanitizeDomain(hostKey));
+          }
+        }
+      } else if (rawMap && typeof rawMap === 'object') {
+        pushMap(rawMap as Record<string, any>, fallbackDomain);
       }
 
       if (items.length === 0) {
@@ -270,18 +298,17 @@ export function ExportView({ links, settings, onImportLinks }: ExportViewProps) 
         <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
           <div className="max-w-2xl">
             <h2 className="text-lg font-semibold text-slate-900">
-              Ekspor Paket GitHub Pages untuk {domainHost}
+              Ekspor Statis Terpusat (0 Kuota Firestore)
             </h2>
             <p className="text-sm text-slate-600 mt-1">
-              GitHub Pages menjalankan file statis secara langsung. Paket ZIP di bawah ini berisi{' '}
-              <span className="font-mono text-slate-800">index.html</span>,{' '}
-              <span className="font-mono text-slate-800">404.html</span>,{' '}
-              <span className="font-mono text-slate-800">links.json</span>, dan folder halaman{' '}
-              <span className="font-mono text-slate-800">HTTP 200 OK</span> untuk{' '}
+              Seluruh domain (<span className="font-mono text-slate-800">newscdn.github.io</span>,{' '}
+              <span className="font-mono text-slate-800">cdnnews.github.io</span>,{' '}
+              <span className="font-mono text-slate-800">cdnbaru.github.io</span>) membaca 1 file{' '}
+              <span className="font-mono text-slate-800">links.json</span> terpusat berisi{' '}
               <span className="font-mono tabular-nums font-semibold text-slate-900">
                 {activeLinks.length}
               </span>{' '}
-              short link aktif pada domain ini.
+              short link aktif — tanpa batas kuota baca Firestore untuk pengunjung maupun bot.
             </p>
           </div>
 
@@ -292,13 +319,22 @@ export function ExportView({ links, settings, onImportLinks }: ExportViewProps) 
               onChange={(e) => setSelectedDomainFilter(e.target.value)}
               className="h-10 px-3 font-mono text-xs bg-white border border-slate-300 rounded-lg text-slate-800 focus:outline-none focus:border-orange-600"
             >
+              <option value="all">Semua Domain (links.json Terpusat)</option>
               {domainOptions.map((d) => (
                 <option key={d} value={d}>
                   {d.replace(/^https?:\/\//, '')}
                 </option>
               ))}
-              <option value="all">Semua Domain (Gabungan)</option>
             </select>
+
+            <button
+              type="button"
+              onClick={handleDownloadCentralLinksJson}
+              className="h-10 inline-flex items-center gap-2 px-4 text-xs font-semibold text-white bg-orange-600 rounded-lg hover:bg-orange-700 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Download className="w-4 h-4" />
+              <span>Unduh links.json</span>
+            </button>
 
             {selectedDomainFilter !== 'all' &&
               selectedDomainFilter !== 'https://newscdn.github.io' && (
@@ -318,33 +354,37 @@ export function ExportView({ links, settings, onImportLinks }: ExportViewProps) 
               type="button"
               onClick={handleDownloadZip}
               disabled={isZipping}
-              className="h-10 inline-flex items-center gap-2 px-5 text-sm font-semibold text-white bg-orange-600 rounded-lg hover:bg-orange-700 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
+              className="h-10 inline-flex items-center gap-2 px-4 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
             >
               <FolderArchive className="w-4 h-4" />
-              <span>{isZipping ? 'Menyiapkan ZIP...' : 'Unduh Paket ZIP GitHub Pages'}</span>
+              <span>{isZipping ? 'Menyiapkan ZIP...' : 'Unduh Paket ZIP'}</span>
             </button>
           </div>
         </div>
 
         <div className="mt-6 pt-5 border-t border-slate-100 grid grid-cols-1 md:grid-cols-4 gap-4 text-xs text-slate-600">
           <div>
-            <div className="font-semibold text-slate-900 mb-1">1. Unduh & Ekstrak ZIP</div>
-            <p>Pilih domain lalu unduh paket ZIP dan ekstrak seluruh isi foldernya.</p>
-          </div>
-          <div>
-            <div className="font-semibold text-slate-900 mb-1">2. Buka Repo GitHub</div>
+            <div className="font-semibold text-slate-900 mb-1">1. Pasang Template 1 Kali</div>
             <p>
-              Masuk ke repository <span className="font-mono text-slate-800">{repoHint}</span> di GitHub dan aktifkan GitHub Pages (branch main / root).
+              Untuk <span className="font-mono">cdnnews.github.io</span> & <span className="font-mono">cdnbaru.github.io</span>, unggah 3 file template ke repo masing-masing.
             </p>
           </div>
           <div>
-            <div className="font-semibold text-slate-900 mb-1">3. Upload 1 Kali Saja</div>
-            <p>Unggah semua file (<span className="font-mono">404.html</span>, <span className="font-mono">index.html</span>, <span className="font-mono">.nojekyll</span>) ke root repo.</p>
+            <div className="font-semibold text-slate-900 mb-1">2. Unduh links.json</div>
+            <p>
+              Klik <strong>Unduh links.json</strong> setiap selesai menambah atau mengedit short link di dashboard.
+            </p>
           </div>
           <div>
-            <div className="font-semibold text-slate-900 mb-1">4. Sinkron Otomatis</div>
+            <div className="font-semibold text-slate-900 mb-1">3. Upload ke 1 Repo Saja</div>
             <p>
-              Setiap short link baru untuk <span className="font-mono text-slate-800">{domainHost}</span> di dashboard langsung aktif real-time tanpa upload ulang.
+              Unggah & timpa <span className="font-mono">links.json</span> ke root repository <span className="font-mono text-slate-800">newscdn/newscdn.github.io</span>.
+            </p>
+          </div>
+          <div>
+            <div className="font-semibold text-slate-900 mb-1">4. Aktif Tanpa Kuota</div>
+            <p>
+              Dalam ±1 menit seluruh domain langsung redirect cepat tanpa menyentuh kuota Firestore.
             </p>
           </div>
         </div>
