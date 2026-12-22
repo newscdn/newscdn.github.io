@@ -1,8 +1,16 @@
 import JSZip from 'jszip';
-import firebaseConfig from '../../firebase-applet-config.json';
 import { DEFAULT_FALLBACK_REDIRECT_URL } from '../data/defaultData';
 import { DomainSettings, ShortLinkItem } from '../types/shortlink';
-import { buildShortUrl, getFullSlugPath, sanitizeDomain, sanitizeSlug } from './urlHelpers';
+import {
+  buildShortUrl,
+  getFullSlugPath,
+  getLinkDomain,
+  sanitizeDomain,
+  sanitizeSlug,
+} from './urlHelpers';
+
+const PRIMARY_HUB_HOST = 'newscdn.github.io';
+const CENTRAL_LINKS_URL = 'https://newscdn.github.io/links.json';
 
 function escapeHtml(text: string): string {
   return text
@@ -14,40 +22,68 @@ function escapeHtml(text: string): string {
 }
 
 function safeJsonForInlineScript(data: unknown): string {
-  return JSON.stringify(data).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026');
+  return JSON.stringify(data)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026');
+}
+
+function extractHost(domainUrl: string): string {
+  return sanitizeDomain(domainUrl)
+    .toLowerCase()
+    .replace(/^https?:\/\//i, '')
+    .replace(/\/.*$/, '');
+}
+
+export interface ExportedLinkEntry {
+  url: string;
+  title: string;
+  description: string;
+  platform: string;
+  delay: number;
+  active: boolean;
 }
 
 export interface ExportedLinksPayload {
+  version: number;
   domain: string;
   brandName: string;
   pathPrefix: string;
+  fallbackUrl: string;
   generatedAt: string;
   totalActive: number;
-  links: Record<
-    string,
-    {
-      url: string;
-      title: string;
-      description: string;
-      platform: string;
-      delay: number;
-      active: boolean;
-    }
-  >;
+  byDomain: Record<string, Record<string, ExportedLinkEntry>>;
+  links: Record<string, ExportedLinkEntry>;
 }
 
 export function buildLinksPayload(
   links: ShortLinkItem[],
-  settings: DomainSettings
+  settings: DomainSettings,
+  options?: { combineAllDomains?: boolean }
 ): ExportedLinksPayload {
+  const combineAll = Boolean(options?.combineAllDomains);
   const domain = sanitizeDomain(settings.baseDomain);
-  const map: ExportedLinksPayload['links'] = {};
+  const targetHost = extractHost(domain);
+  const fallbackUrl =
+    settings.rootFallbackUrl.trim() && /^https?:\/\//i.test(settings.rootFallbackUrl.trim())
+      ? settings.rootFallbackUrl.trim()
+      : DEFAULT_FALLBACK_REDIRECT_URL;
+
+  const byDomain: Record<string, Record<string, ExportedLinkEntry>> = {};
+  const primaryFlatMap: Record<string, ExportedLinkEntry> = {};
+  let totalActive = 0;
 
   for (const item of links) {
     if (!item.active) continue;
-    const key = getFullSlugPath(settings, item.slug);
+    const key = getFullSlugPath(settings, item.slug).toLowerCase();
     if (!key) continue;
-    map[key] = {
+
+    const itemHost = extractHost(getLinkDomain(item, settings));
+    if (!combineAll && itemHost !== targetHost) {
+      continue;
+    }
+
+    const entry: ExportedLinkEntry = {
       url: item.targetUrl,
       title: item.title || item.slug,
       description: item.description || '',
@@ -55,20 +91,37 @@ export function buildLinksPayload(
       delay: item.delaySeconds,
       active: item.active,
     };
+
+    if (!byDomain[itemHost]) {
+      byDomain[itemHost] = {};
+    }
+    byDomain[itemHost][key] = entry;
+    totalActive += 1;
+
+    if (!combineAll || itemHost === targetHost) {
+      primaryFlatMap[key] = entry;
+    }
   }
 
   return {
+    version: 2,
     domain,
     brandName: settings.brandName || 'NewsCDN',
     pathPrefix: sanitizeSlug(settings.pathPrefix),
+    fallbackUrl,
     generatedAt: new Date().toISOString(),
-    totalActive: Object.keys(map).length,
-    links: map,
+    totalActive,
+    byDomain,
+    links: primaryFlatMap,
   };
 }
 
-export function generateLinksJson(links: ShortLinkItem[], settings: DomainSettings): string {
-  return JSON.stringify(buildLinksPayload(links, settings), null, 2);
+export function generateLinksJson(
+  links: ShortLinkItem[],
+  settings: DomainSettings,
+  options?: { combineAllDomains?: boolean }
+): string {
+  return JSON.stringify(buildLinksPayload(links, settings, options), null, 2);
 }
 
 export function generateStaticSlugHtml(link: ShortLinkItem, settings: DomainSettings): string {
@@ -181,11 +234,10 @@ export function generate404Html(
   const fallbackJson = safeJsonForInlineScript(
     settings.rootFallbackUrl.trim() || DEFAULT_FALLBACK_REDIRECT_URL
   );
-  const projectIdJson = safeJsonForInlineScript(firebaseConfig.projectId);
-  const databaseIdJson = safeJsonForInlineScript(firebaseConfig.firestoreDatabaseId);
-  const apiKeyJson = safeJsonForInlineScript(firebaseConfig.apiKey);
-  const domainHost = sanitizeDomain(settings.baseDomain).replace(/^https?:\/\//, '');
-  const configuredHostJson = safeJsonForInlineScript(domainHost.toLowerCase());
+  const domainHost = extractHost(settings.baseDomain);
+  const configuredHostJson = safeJsonForInlineScript(domainHost);
+  const hubHostJson = safeJsonForInlineScript(PRIMARY_HUB_HOST);
+  const centralUrlJson = safeJsonForInlineScript(CENTRAL_LINKS_URL);
   const brandName = escapeHtml(settings.brandName || 'NewsCDN');
 
   return `<!doctype html>
@@ -240,12 +292,12 @@ export function generate404Html(
     </main>
     <script>
       (function () {
-        var PROJECT_ID = ${projectIdJson};
-        var DATABASE_ID = ${databaseIdJson};
-        var API_KEY = ${apiKeyJson};
+        var PRIMARY_HUB_HOST = ${hubHostJson};
+        var CENTRAL_LINKS_URL = ${centralUrlJson};
         var CONFIGURED_HOST = ${configuredHostJson};
         var INLINE_LINKS = ${inlineMapJson};
-        var FALLBACK_URL = ${fallbackJson};
+        var DEFAULT_FALLBACK_URL = ${fallbackJson};
+        var TEMPLATE_ONLY = ${templateOnly ? 'true' : 'false'};
 
         function normalizeSlug(raw) {
           try {
@@ -257,17 +309,12 @@ export function generate404Html(
           }
         }
 
-        function toBase64Url(text) {
-          var bytes = new TextEncoder().encode(text);
-          var binary = '';
-          for (var i = 0; i < bytes.length; i++) {
-            binary += String.fromCharCode(bytes[i]);
-          }
-          return btoa(binary)
-            .replace(/\\+/g, '-')
-            .replace(/\\//g, '_')
-            .replace(/=+$/g, '')
-            .slice(0, 128);
+        function normalizeHost(raw) {
+          return String(raw || '')
+            .trim()
+            .toLowerCase()
+            .replace(/^https?:\\/\\//i, '')
+            .replace(/\\/.*$/, '');
         }
 
         function isSafeHttpUrl(url) {
@@ -298,84 +345,41 @@ export function generate404Html(
           return true;
         }
 
-        function redirectToFallback() {
-          var configEndpoint =
-            'https://firestore.googleapis.com/v1/projects/' +
-            encodeURIComponent(PROJECT_ID) +
-            '/databases/' +
-            encodeURIComponent(DATABASE_ID) +
-            '/documents/publicConfig/site?key=' +
-            encodeURIComponent(API_KEY);
-
-          fetch(configEndpoint, { cache: 'no-store' })
-            .then(function (res) {
-              if (!res.ok) throw new Error('no config');
-              return res.json();
-            })
-            .then(function (doc) {
-              var fields = (doc && doc.fields) || {};
-              var configured = fields.fallbackUrl ? fields.fallbackUrl.stringValue : '';
-              var target = isSafeHttpUrl(configured) ? configured.trim() : FALLBACK_URL;
-              if (isSafeHttpUrl(target)) {
-                window.location.replace(target);
-              }
-            })
-            .catch(function () {
-              if (isSafeHttpUrl(FALLBACK_URL)) {
-                window.location.replace(FALLBACK_URL);
-              }
-            });
+        function redirectToFallback(configuredFallback) {
+          var target = isSafeHttpUrl(configuredFallback)
+            ? configuredFallback.trim()
+            : DEFAULT_FALLBACK_URL;
+          if (isSafeHttpUrl(target)) {
+            window.location.replace(target);
+          }
         }
 
-        var TEMPLATE_ONLY = ${templateOnly ? 'true' : 'false'};
-
-        function checkStaticFallback(pathSlug) {
-          if (TEMPLATE_ONLY) {
-            return Promise.resolve(false);
+        function findEntryInMap(map, slug) {
+          if (!map || typeof map !== 'object') return null;
+          if (map[slug]) return map[slug];
+          var keys = Object.keys(map);
+          for (var i = 0; i < keys.length; i++) {
+            if (normalizeSlug(keys[i]) === slug) {
+              return map[keys[i]];
+            }
           }
-          if (INLINE_LINKS[pathSlug] && performRedirect(INLINE_LINKS[pathSlug])) {
-            return Promise.resolve(true);
-          }
-          return fetch('/links.json', { cache: 'no-store' })
-            .then(function (res) {
-              if (!res.ok) throw new Error('not found');
-              return res.json();
-            })
-            .then(function (data) {
-              var links = (data && data.links) || {};
-              var matched = links[pathSlug];
-              if (!matched) {
-                var keys = Object.keys(links);
-                for (var i = 0; i < keys.length; i++) {
-                  if (normalizeSlug(keys[i]) === pathSlug) {
-                    matched = links[keys[i]];
-                    break;
-                  }
-                }
-              }
-              if (matched && matched.active !== false && performRedirect(matched)) {
-                return true;
-              }
-              return false;
-            })
-            .catch(function () {
-              return false;
-            });
+          return null;
         }
 
-        function fetchRedirectDoc(keyStr) {
-          var docId = toBase64Url(keyStr);
-          var endpoint =
-            'https://firestore.googleapis.com/v1/projects/' +
-            encodeURIComponent(PROJECT_ID) +
-            '/databases/' +
-            encodeURIComponent(DATABASE_ID) +
-            '/documents/redirects/' +
-            encodeURIComponent(docId) +
-            '?key=' +
-            encodeURIComponent(API_KEY);
+        function findDomainMap(byDomain, host) {
+          if (!byDomain || typeof byDomain !== 'object') return null;
+          if (byDomain[host]) return byDomain[host];
+          var hosts = Object.keys(byDomain);
+          for (var i = 0; i < hosts.length; i++) {
+            if (normalizeHost(hosts[i]) === host) {
+              return byDomain[hosts[i]];
+            }
+          }
+          return null;
+        }
 
-          return fetch(endpoint, { cache: 'no-store' })
+        function fetchJson(url) {
+          return fetch(url, { cache: 'no-store' })
             .then(function (res) {
               if (!res.ok) return null;
               return res.json();
@@ -385,19 +389,29 @@ export function generate404Html(
             });
         }
 
-        function getDocStatus(doc) {
-          if (!doc || !doc.fields) return 'missing';
-          var fields = doc.fields;
-          var active = fields.active ? fields.active.booleanValue : false;
-          if (active !== true) return 'inactive';
-          var targetUrl = fields.targetUrl ? fields.targetUrl.stringValue : '';
-          var title = fields.title ? fields.title.stringValue : '';
-          var delayVal = fields.delaySeconds
-            ? Number(fields.delaySeconds.integerValue || fields.delaySeconds.doubleValue || 0)
-            : 0;
-          return performRedirect({ url: targetUrl, title: title, delay: delayVal })
-            ? 'redirected'
-            : 'inactive';
+        function resolveFromData(data, currentHost, pathSlug) {
+          if (!data || typeof data !== 'object') return false;
+          var fallbackUrl = data.fallbackUrl || DEFAULT_FALLBACK_URL;
+          var matched = null;
+
+          if (data.byDomain && typeof data.byDomain === 'object') {
+            var domainMap = findDomainMap(data.byDomain, currentHost);
+            if (domainMap) {
+              matched = findEntryInMap(domainMap, pathSlug);
+            }
+          }
+
+          if (!matched && data.links && typeof data.links === 'object') {
+            var dataHost = normalizeHost(data.domain);
+            if (!data.byDomain || !dataHost || dataHost === currentHost) {
+              matched = findEntryInMap(data.links, pathSlug);
+            }
+          }
+
+          if (matched && matched.active !== false && performRedirect(matched)) {
+            return true;
+          }
+          return false;
         }
 
         var pathSlug = normalizeSlug(window.location.pathname);
@@ -406,28 +420,46 @@ export function generate404Html(
           return;
         }
 
-        var currentHost = String(window.location.hostname || '').toLowerCase() || CONFIGURED_HOST;
+        var currentHost = normalizeHost(window.location.hostname) || CONFIGURED_HOST || PRIMARY_HUB_HOST;
         var brandEl = document.getElementById('brand-host');
         if (brandEl && currentHost) {
           brandEl.textContent = currentHost;
         }
 
-        var scopedKey = currentHost ? currentHost + '/' + pathSlug : pathSlug;
+        var primaryUrl = currentHost === PRIMARY_HUB_HOST ? '/links.json' : CENTRAL_LINKS_URL;
+        var secondaryUrl = currentHost === PRIMARY_HUB_HOST ? null : '/links.json';
 
-        fetchRedirectDoc(scopedKey)
-          .then(function (doc) {
-            var status = getDocStatus(doc);
-            if (status === 'redirected') return true;
-            if (status === 'inactive') return false;
-            return checkStaticFallback(pathSlug);
-          })
-          .then(function (handled) {
-            if (handled === false) redirectToFallback();
+        fetchJson(primaryUrl)
+          .then(function (data) {
+            if (data) {
+              if (resolveFromData(data, currentHost, pathSlug)) return true;
+              if (!TEMPLATE_ONLY && INLINE_LINKS[pathSlug] && performRedirect(INLINE_LINKS[pathSlug])) {
+                return true;
+              }
+              redirectToFallback(data.fallbackUrl || DEFAULT_FALLBACK_URL);
+              return true;
+            }
+            if (secondaryUrl) {
+              return fetchJson(secondaryUrl).then(function (localData) {
+                if (localData && resolveFromData(localData, currentHost, pathSlug)) return true;
+                if (!TEMPLATE_ONLY && INLINE_LINKS[pathSlug] && performRedirect(INLINE_LINKS[pathSlug])) {
+                  return true;
+                }
+                redirectToFallback((localData && localData.fallbackUrl) || DEFAULT_FALLBACK_URL);
+                return false;
+              });
+            }
+            if (!TEMPLATE_ONLY && INLINE_LINKS[pathSlug] && performRedirect(INLINE_LINKS[pathSlug])) {
+              return true;
+            }
+            redirectToFallback(DEFAULT_FALLBACK_URL);
+            return false;
           })
           .catch(function () {
-            checkStaticFallback(pathSlug).then(function (ok) {
-              if (!ok) redirectToFallback();
-            });
+            if (!TEMPLATE_ONLY && INLINE_LINKS[pathSlug] && performRedirect(INLINE_LINKS[pathSlug])) {
+              return;
+            }
+            redirectToFallback(DEFAULT_FALLBACK_URL);
           });
       })();
     </script>
@@ -455,22 +487,22 @@ export function generateRootIndexHtml(
   const fallbackJson = safeJsonForInlineScript(
     settings.rootFallbackUrl.trim() || DEFAULT_FALLBACK_REDIRECT_URL
   );
-  const projectIdJson = safeJsonForInlineScript(firebaseConfig.projectId);
-  const databaseIdJson = safeJsonForInlineScript(firebaseConfig.firestoreDatabaseId);
-  const apiKeyJson = safeJsonForInlineScript(firebaseConfig.apiKey);
-  const domainHost = sanitizeDomain(settings.baseDomain).replace(/^https?:\/\//, '');
-  const configuredHostJson = safeJsonForInlineScript(domainHost.toLowerCase());
+  const domainHost = extractHost(settings.baseDomain);
+  const configuredHostJson = safeJsonForInlineScript(domainHost);
+  const hubHostJson = safeJsonForInlineScript(PRIMARY_HUB_HOST);
+  const centralUrlJson = safeJsonForInlineScript(CENTRAL_LINKS_URL);
   const brandName = escapeHtml(settings.brandName || 'NewsCDN');
   const domainDisplay = escapeHtml(domainHost);
 
-  const directoryHtml = settings.showPublicDirectoryOnRoot
-    ? `<ul class="list">${Object.entries(payload.links)
-        .map(
-          ([slug, item]) =>
-            `<li><a href="/${escapeHtml(slug)}"><strong>${escapeHtml(item.title)}</strong><span>/${escapeHtml(slug)}</span></a></li>`
-        )
-        .join('')}</ul>`
-    : `<p class="desc">Portal pengalihan tautan resmi <strong>${domainDisplay}</strong>. Gunakan tautan pendek yang valid untuk langsung diarahkan ke halaman tujuan.</p>`;
+  const directoryHtml =
+    !templateOnly && settings.showPublicDirectoryOnRoot
+      ? `<ul class="list">${Object.entries(payload.links)
+          .map(
+            ([slug, item]) =>
+              `<li><a href="/${escapeHtml(slug)}"><strong>${escapeHtml(item.title)}</strong><span>/${escapeHtml(slug)}</span></a></li>`
+          )
+          .join('')}</ul>`
+      : `<p class="desc">Portal pengalihan tautan resmi <strong>${domainDisplay}</strong>. Gunakan tautan pendek yang valid untuk langsung diarahkan ke halaman tujuan.</p>`;
 
   return `<!doctype html>
 <html lang="id">
@@ -528,120 +560,101 @@ export function generateRootIndexHtml(
     </main>
     <script>
       (function () {
-        var PROJECT_ID = ${projectIdJson};
-        var DATABASE_ID = ${databaseIdJson};
-        var API_KEY = ${apiKeyJson};
+        var PRIMARY_HUB_HOST = ${hubHostJson};
+        var CENTRAL_LINKS_URL = ${centralUrlJson};
         var CONFIGURED_HOST = ${configuredHostJson};
         var INLINE_LINKS = ${inlineMapJson};
-        var FALLBACK_URL = ${fallbackJson};
+        var DEFAULT_FALLBACK_URL = ${fallbackJson};
         var SHOW_DIRECTORY = ${!templateOnly && settings.showPublicDirectoryOnRoot ? 'true' : 'false'};
         var TEMPLATE_ONLY = ${templateOnly ? 'true' : 'false'};
 
-        function toBase64Url(text) {
-          var bytes = new TextEncoder().encode(text);
-          var binary = '';
-          for (var i = 0; i < bytes.length; i++) {
-            binary += String.fromCharCode(bytes[i]);
+        function normalizeSlug(raw) {
+          try {
+            return decodeURIComponent(String(raw || ''))
+              .toLowerCase()
+              .replace(/^\\/+|\\/+$/g, '');
+          } catch (e) {
+            return String(raw || '').toLowerCase().replace(/^\\/+|\\/+$/g, '');
           }
-          return btoa(binary)
-            .replace(/\\+/g, '-')
-            .replace(/\\//g, '_')
-            .replace(/=+$/g, '')
-            .slice(0, 128);
+        }
+
+        function normalizeHost(raw) {
+          return String(raw || '')
+            .trim()
+            .toLowerCase()
+            .replace(/^https?:\\/\\//i, '')
+            .replace(/\\/.*$/, '');
         }
 
         function isSafeHttpUrl(url) {
           return typeof url === 'string' && /^https?:\\/\\//i.test(url.trim());
         }
 
-        function redirectToFallback() {
-          var configEndpoint =
-            'https://firestore.googleapis.com/v1/projects/' +
-            encodeURIComponent(PROJECT_ID) +
-            '/databases/' +
-            encodeURIComponent(DATABASE_ID) +
-            '/documents/publicConfig/site?key=' +
-            encodeURIComponent(API_KEY);
+        function redirectToFallback(configuredFallback) {
+          var target = isSafeHttpUrl(configuredFallback)
+            ? configuredFallback.trim()
+            : DEFAULT_FALLBACK_URL;
+          if (isSafeHttpUrl(target)) {
+            window.location.replace(target);
+          }
+        }
 
-          fetch(configEndpoint, { cache: 'no-store' })
-            .then(function (res) { return res.ok ? res.json() : null; })
-            .then(function (doc) {
-              var fields = (doc && doc.fields) || {};
-              var configured = fields.fallbackUrl ? fields.fallbackUrl.stringValue : '';
-              var target = isSafeHttpUrl(configured) ? configured.trim() : FALLBACK_URL;
-              if (isSafeHttpUrl(target)) {
-                window.location.replace(target);
-              }
-            })
-            .catch(function () {
-              if (isSafeHttpUrl(FALLBACK_URL)) {
-                window.location.replace(FALLBACK_URL);
-              }
-            });
+        function fetchJson(url) {
+          return fetch(url, { cache: 'no-store' })
+            .then(function (r) { return r.ok ? r.json() : null; })
+            .catch(function () { return null; });
         }
 
         var params = new URLSearchParams(window.location.search);
         var querySlug = params.get('go') || params.get('s') || params.get('to') || '';
         var hashSlug = (window.location.hash || '').replace(/^#\\/?/, '');
-        var candidate = (querySlug || hashSlug).toLowerCase().replace(/^\\/+|\\/+$/g, '');
+        var candidate = normalizeSlug(querySlug || hashSlug);
 
         if (!candidate) {
           if (!SHOW_DIRECTORY) {
-            redirectToFallback();
+            redirectToFallback(DEFAULT_FALLBACK_URL);
           }
           return;
         }
 
-        var currentHost = String(window.location.hostname || '').toLowerCase() || CONFIGURED_HOST;
-        var docId = toBase64Url((currentHost ? currentHost + '/' : '') + candidate);
-        var endpoint =
-          'https://firestore.googleapis.com/v1/projects/' +
-          encodeURIComponent(PROJECT_ID) +
-          '/databases/' +
-          encodeURIComponent(DATABASE_ID) +
-          '/documents/redirects/' +
-          encodeURIComponent(docId) +
-          '?key=' +
-          encodeURIComponent(API_KEY);
+        var currentHost = normalizeHost(window.location.hostname) || CONFIGURED_HOST || PRIMARY_HUB_HOST;
+        var primaryUrl = currentHost === PRIMARY_HUB_HOST ? '/links.json' : CENTRAL_LINKS_URL;
 
-        fetch(endpoint, { cache: 'no-store' })
-          .then(function (res) { return res.ok ? res.json() : null; })
-          .then(function (doc) {
-            if (doc && doc.fields) {
-              var active = doc.fields.active ? doc.fields.active.booleanValue : false;
-              var targetUrl = doc.fields.targetUrl ? doc.fields.targetUrl.stringValue : '';
-              if (active === true && isSafeHttpUrl(targetUrl)) {
-                window.location.replace(targetUrl);
-                return true;
+        fetchJson(primaryUrl)
+          .then(function (data) {
+            if (data && typeof data === 'object') {
+              var matched = null;
+              if (data.byDomain && data.byDomain[currentHost]) {
+                matched = data.byDomain[currentHost][candidate] || null;
               }
-              redirectToFallback();
-              return true;
-            }
-            if (TEMPLATE_ONLY) {
-              redirectToFallback();
-              return false;
-            }
-            if (INLINE_LINKS[candidate] && isSafeHttpUrl(INLINE_LINKS[candidate].url)) {
-              window.location.replace(INLINE_LINKS[candidate].url);
-              return true;
-            }
-            return fetch('/links.json', { cache: 'no-store' })
-              .then(function (r) { return r.ok ? r.json() : null; })
-              .then(function (data) {
-                var entry = data && data.links && data.links[candidate];
-                if (entry && isSafeHttpUrl(entry.url) && entry.active !== false) {
-                  window.location.replace(entry.url);
-                  return true;
+              if (!matched && data.links) {
+                var dataHost = normalizeHost(data.domain);
+                if (!data.byDomain || !dataHost || dataHost === currentHost) {
+                  matched = data.links[candidate] || null;
                 }
-                redirectToFallback();
-                return false;
-              });
+              }
+              if (matched && matched.active !== false && isSafeHttpUrl(matched.url)) {
+                window.location.replace(matched.url);
+                return;
+              }
+              if (!TEMPLATE_ONLY && INLINE_LINKS[candidate] && isSafeHttpUrl(INLINE_LINKS[candidate].url)) {
+                window.location.replace(INLINE_LINKS[candidate].url);
+                return;
+              }
+              redirectToFallback(data.fallbackUrl || DEFAULT_FALLBACK_URL);
+              return;
+            }
+            if (!TEMPLATE_ONLY && INLINE_LINKS[candidate] && isSafeHttpUrl(INLINE_LINKS[candidate].url)) {
+              window.location.replace(INLINE_LINKS[candidate].url);
+              return;
+            }
+            redirectToFallback(DEFAULT_FALLBACK_URL);
           })
           .catch(function () {
-            if (INLINE_LINKS[candidate] && isSafeHttpUrl(INLINE_LINKS[candidate].url)) {
+            if (!TEMPLATE_ONLY && INLINE_LINKS[candidate] && isSafeHttpUrl(INLINE_LINKS[candidate].url)) {
               window.location.replace(INLINE_LINKS[candidate].url);
             } else {
-              redirectToFallback();
+              redirectToFallback(DEFAULT_FALLBACK_URL);
             }
           });
       })();
@@ -651,51 +664,56 @@ export function generateRootIndexHtml(
 `;
 }
 
-export function generateReadmeMd(links: ShortLinkItem[], settings: DomainSettings): string {
-  const activeLinks = links.filter((l) => l.active);
+export function generateReadmeMd(
+  links: ShortLinkItem[],
+  settings: DomainSettings,
+  options?: { combineAllDomains?: boolean }
+): string {
+  const payload = buildLinksPayload(links, settings, options);
   const domain = sanitizeDomain(settings.baseDomain);
-  const host = domain.replace(/^https?:\/\//, '');
+  const host = extractHost(domain);
   const repoHint = host.endsWith('.github.io') ? `${host.split('.')[0]}/${host}` : host;
-  const exampleSlug = activeLinks[0]
-    ? getFullSlugPath(settings, activeLinks[0].slug)
-    : 'promo-shopee';
+  const firstSlug = Object.keys(payload.links)[0] || 'promo-shopee';
 
-  return `# Short Link Redirect untuk ${domain}
+  return `# Short Link Redirect (Mode Statis Penuh — 0 Kuota Firestore)
 
-Paket file statis ini dibuat agar domain **${domain}** dapat berfungsi sebagai pemendek tautan langsung di **GitHub Pages** dengan **sinkronisasi real-time otomatis** ke database dashboard Anda.
+Paket ini menggunakan **file statis \`links.json\` terpusat** di \`https://newscdn.github.io/links.json\`, sehingga **tidak memakai kuota baca Firestore** untuk pengunjung maupun bot/crawler.
 
 ## File yang Disertakan
 
-1. \`404.html\` — Router real-time yang langsung mengecek Firestore untuk domain \`${host}\` setiap kali ada pengunjung (termasuk slug baru yang dibuat nanti di dashboard atau slug berekstensi \`.mp4\` / \`.jpg\`), plus fallback otomatis ke link Adsterra jika slug tidak ditemukan.
-2. \`index.html\` — Halaman beranda & router query parameter (\`${domain}/?go=${exampleSlug}\`) yang juga tersinkron real-time ke Firestore.
-3. \`links.json\` — Cadangan data JSON tautan aktif saat file diekspor (${activeLinks.length} tautan).
-4. \`<slug>/index.html\` — Halaman statis berstatus **HTTP 200 OK** beserta OpenGraph meta tag untuk preview rapi di WhatsApp / Telegram.
+1. \`links.json\` — Database JSON terpusat berisi seluruh short link aktif (${payload.totalActive} tautan).
+2. \`404.html\` — Router statis untuk semua path (termasuk slug \`.mp4\`, \`.jpg\`, dll.) yang membaca \`links.json\` tanpa Firestore, plus redirect otomatis ke link fallback jika slug tidak ditemukan.
+3. \`index.html\` — Halaman beranda & router query parameter (\`${domain}/?go=${firstSlug}\`).
+4. \`<slug>/index.html\` — Halaman statis **HTTP 200 OK** beserta OpenGraph meta tag (preview WhatsApp / Telegram).
 5. \`.nojekyll\` — Memastikan GitHub Pages menyajikan semua folder dan file tanpa diproses Jekyll.
 
-## Cara Upload & Sinkronisasi ke GitHub (${domain})
+## Cara Update Short Link (Sangat Cepat)
 
-1. Buka repository GitHub untuk domain ini (\`${repoHint}\`).
-2. Ekstrak seluruh isi file ZIP ini ke komputer Anda.
-3. Unggah semua file (\`404.html\`, \`index.html\`, \`links.json\`, \`.nojekyll\`, dan folder jika ada) ke root repository (branch \`main\`) lalu commit.
-4. Aktifkan GitHub Pages di **Settings → Pages → Deploy from branch (main / root)**.
-5. **Sinkronisasi Otomatis Aktif**: Setelah upload pertama ini selesai, setiap short link baru atau perubahan link untuk **${host}** yang Anda buat di dashboard \`https://newscdn.github.io\` akan **otomatis aktif dalam hitungan detik** tanpa perlu mengunggah ulang ZIP.
+1. Buat/edit link di dashboard \`https://newscdn.github.io\`.
+2. Klik tombol **Unduh \`links.json\`** di bagian atas dashboard.
+3. Unggah & timpa file \`links.json\` di root repository **\`${repoHint}\`** (branch \`main\`).
+4. Dalam ±1 menit, **semua domain** (\`newscdn.github.io\`, \`cdnnews.github.io\`, \`cdnbaru.github.io\`, dll.) otomatis ikut terbarui tanpa perlu mengunggah ulang repo domain lainnya.
 `;
 }
 
 export async function exportGitHubPagesZip(
   links: ShortLinkItem[],
-  settings: DomainSettings
+  settings: DomainSettings,
+  options?: { combineAllDomains?: boolean }
 ): Promise<Blob> {
+  const combineAll = Boolean(options?.combineAllDomains);
   const zip = new JSZip();
 
   zip.file('index.html', generateRootIndexHtml(links, settings));
   zip.file('404.html', generate404Html(links, settings));
-  zip.file('links.json', generateLinksJson(links, settings));
+  zip.file('links.json', generateLinksJson(links, settings, { combineAllDomains: combineAll }));
   zip.file('.nojekyll', '');
-  zip.file('README.md', generateReadmeMd(links, settings));
+  zip.file('README.md', generateReadmeMd(links, settings, { combineAllDomains: combineAll }));
 
+  const targetHost = extractHost(settings.baseDomain);
   for (const item of links) {
     if (!item.active) continue;
+    if (extractHost(getLinkDomain(item, settings)) !== targetHost) continue;
     const fullPath = getFullSlugPath(settings, item.slug);
     if (!fullPath) continue;
 
@@ -703,7 +721,6 @@ export async function exportGitHubPagesZip(
       zip.file(fullPath, generateStaticSlugHtml(item, settings));
     } else if (/\.[a-z0-9]{1,8}$/i.test(fullPath)) {
       // Slug berekstensi non-HTML (misalnya .mp4, .jpg, .pdf) ditangani langsung oleh 404.html + links.json
-      // agar GitHub Pages tidak memaksa redirect 301 ke trailing slash atau mengirim Content-Type media.
       continue;
     } else {
       zip.file(`${fullPath}/index.html`, generateStaticSlugHtml(item, settings));
@@ -718,7 +735,7 @@ export async function exportRedirectTemplateZip(
   settings: DomainSettings
 ): Promise<Blob> {
   const cleanDomain = sanitizeDomain(domainUrl);
-  const host = cleanDomain.replace(/^https?:\/\//, '');
+  const host = extractHost(cleanDomain);
   const repoHint = host.endsWith('.github.io') ? `${host.split('.')[0]}/${host}` : host;
   const scopedSettings: DomainSettings = {
     ...settings,
@@ -732,10 +749,10 @@ export async function exportRedirectTemplateZip(
   zip.file('.nojekyll', '');
   zip.file(
     'README.md',
-    `# Template Redirect Khusus untuk ${cleanDomain}
+    `# Template Redirect Statis (0 Kuota Firestore) untuk ${cleanDomain}
 
-Repository ini hanya berfungsi sebagai domain redirect ringan (tanpa aplikasi dashboard).
-Dashboard utama tetap berada di **https://newscdn.github.io**.
+Repository ini hanya berfungsi sebagai domain redirect ringan (tanpa dashboard & tanpa memakai kuota Firestore).
+Seluruh data short link dibaca otomatis dari file terpusat **https://newscdn.github.io/links.json**.
 
 ## Cara Pasang (Cukup 1 Kali)
 
@@ -745,7 +762,7 @@ Dashboard utama tetap berada di **https://newscdn.github.io**.
    - \`index.html\`
    - \`.nojekyll\`
 3. Aktifkan GitHub Pages di **Settings → Pages → Deploy from branch (main / root)**.
-4. Selesai! Semua short link untuk **${host}** yang dibuat/diubah di dashboard **https://newscdn.github.io** akan otomatis langsung berfungsi dan mengarah ke URL tujuan secara real-time.
+4. Selesai! Setiap kali Anda memperbarui **\`links.json\`** di \`newscdn/newscdn.github.io\`, semua short link untuk **${host}** langsung ikut aktif otomatis tanpa batas kuota.
 `
   );
 
