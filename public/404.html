@@ -63,9 +63,8 @@
     </main>
     <script>
       (function () {
-        var PROJECT_ID = 'gen-lang-client-0124081074';
-        var DATABASE_ID = 'ai-studio-newscdnshortlink-35f70a82-1713-4a04-85fd-cff508cd10af';
-        var API_KEY = 'AIzaSyAYByBj-tYNoBuAZQseEM9pGQOAoCKs8ck';
+        var PRIMARY_HUB_HOST = 'newscdn.github.io';
+        var CENTRAL_LINKS_URL = 'https://newscdn.github.io/links.json';
         var DEFAULT_FALLBACK_URL = 'https://asiafilm.org/4/8796685a7ba81bc75caa1606d8681caf';
 
         function normalizeSlug(raw) {
@@ -78,17 +77,12 @@
           }
         }
 
-        function toBase64Url(text) {
-          var bytes = new TextEncoder().encode(text);
-          var binary = '';
-          for (var i = 0; i < bytes.length; i++) {
-            binary += String.fromCharCode(bytes[i]);
-          }
-          return btoa(binary)
-            .replace(/\+/g, '-')
-            .replace(/\//g, '_')
-            .replace(/=+$/g, '')
-            .slice(0, 128);
+        function normalizeHost(raw) {
+          return String(raw || '')
+            .trim()
+            .toLowerCase()
+            .replace(/^https?:\/\//i, '')
+            .replace(/\/.*$/, '');
         }
 
         function isSafeHttpUrl(url) {
@@ -119,78 +113,41 @@
           return true;
         }
 
-        function redirectToFallback() {
-          var configEndpoint =
-            'https://firestore.googleapis.com/v1/projects/' +
-            encodeURIComponent(PROJECT_ID) +
-            '/databases/' +
-            encodeURIComponent(DATABASE_ID) +
-            '/documents/publicConfig/site?key=' +
-            encodeURIComponent(API_KEY);
-
-          fetch(configEndpoint, { cache: 'no-store' })
-            .then(function (res) {
-              if (!res.ok) throw new Error('no config');
-              return res.json();
-            })
-            .then(function (doc) {
-              var fields = (doc && doc.fields) || {};
-              var configured = fields.fallbackUrl ? fields.fallbackUrl.stringValue : '';
-              var target = isSafeHttpUrl(configured) ? configured.trim() : DEFAULT_FALLBACK_URL;
-              window.location.replace(target);
-            })
-            .catch(function () {
-              window.location.replace(DEFAULT_FALLBACK_URL);
-            });
+        function redirectToFallback(configuredFallback) {
+          var target = isSafeHttpUrl(configuredFallback)
+            ? configuredFallback.trim()
+            : DEFAULT_FALLBACK_URL;
+          if (isSafeHttpUrl(target)) {
+            window.location.replace(target);
+          }
         }
 
-        function checkLinksJsonFallback(pathSlug) {
-          return fetch('/links.json', { cache: 'no-store' })
-            .then(function (res) {
-              if (!res.ok) throw new Error('not found');
-              return res.json();
-            })
-            .then(function (data) {
-              var links = (data && data.links) || {};
-              var matched = links[pathSlug];
-              if (!matched) {
-                var keys = Object.keys(links);
-                for (var i = 0; i < keys.length; i++) {
-                  if (normalizeSlug(keys[i]) === pathSlug) {
-                    matched = links[keys[i]];
-                    break;
-                  }
-                }
-              }
-              if (matched && matched.active !== false && performRedirect(matched)) {
-                return true;
-              }
-              return false;
-            })
-            .catch(function () {
-              return false;
-            });
+        function findEntryInMap(map, slug) {
+          if (!map || typeof map !== 'object') return null;
+          if (map[slug]) return map[slug];
+          var keys = Object.keys(map);
+          for (var i = 0; i < keys.length; i++) {
+            if (normalizeSlug(keys[i]) === slug) {
+              return map[keys[i]];
+            }
+          }
+          return null;
         }
 
-        var pathSlug = normalizeSlug(window.location.pathname);
-        if (!pathSlug) {
-          window.location.replace('/');
-          return;
+        function findDomainMap(byDomain, host) {
+          if (!byDomain || typeof byDomain !== 'object') return null;
+          if (byDomain[host]) return byDomain[host];
+          var hosts = Object.keys(byDomain);
+          for (var i = 0; i < hosts.length; i++) {
+            if (normalizeHost(hosts[i]) === host) {
+              return byDomain[hosts[i]];
+            }
+          }
+          return null;
         }
 
-        function fetchRedirectDoc(keyStr) {
-          var docId = toBase64Url(keyStr);
-          var endpoint =
-            'https://firestore.googleapis.com/v1/projects/' +
-            encodeURIComponent(PROJECT_ID) +
-            '/databases/' +
-            encodeURIComponent(DATABASE_ID) +
-            '/documents/redirects/' +
-            encodeURIComponent(docId) +
-            '?key=' +
-            encodeURIComponent(API_KEY);
-
-          return fetch(endpoint, { cache: 'no-store' })
+        function fetchJson(url) {
+          return fetch(url, { cache: 'no-store' })
             .then(function (res) {
               if (!res.ok) return null;
               return res.json();
@@ -200,51 +157,63 @@
             });
         }
 
-        var currentHost = String(window.location.hostname || '').toLowerCase();
+        function resolveFromData(data, currentHost, pathSlug) {
+          if (!data || typeof data !== 'object') return false;
+          var fallbackUrl = data.fallbackUrl || DEFAULT_FALLBACK_URL;
+          var matched = null;
+
+          if (data.byDomain && typeof data.byDomain === 'object') {
+            var domainMap = findDomainMap(data.byDomain, currentHost);
+            if (domainMap) {
+              matched = findEntryInMap(domainMap, pathSlug);
+            }
+          }
+
+          if (!matched && data.links && typeof data.links === 'object') {
+            var dataHost = normalizeHost(data.domain);
+            if (!data.byDomain || !dataHost || dataHost === currentHost) {
+              matched = findEntryInMap(data.links, pathSlug);
+            }
+          }
+
+          if (matched && matched.active !== false && performRedirect(matched)) {
+            return true;
+          }
+
+          redirectToFallback(fallbackUrl);
+          return true;
+        }
+
+        var pathSlug = normalizeSlug(window.location.pathname);
+        if (!pathSlug) {
+          window.location.replace('/');
+          return;
+        }
+
+        var currentHost = normalizeHost(window.location.hostname) || PRIMARY_HUB_HOST;
         var brandEl = document.getElementById('brand-host');
         if (brandEl && currentHost) {
           brandEl.textContent = currentHost;
         }
 
-        function getDocStatus(doc) {
-          if (!doc || !doc.fields) return 'missing';
-          var fields = doc.fields;
-          var active = fields.active ? fields.active.booleanValue : false;
-          if (active !== true) return 'inactive';
-          var targetUrl = fields.targetUrl ? fields.targetUrl.stringValue : '';
-          var title = fields.title ? fields.title.stringValue : '';
-          var delayVal = fields.delaySeconds
-            ? Number(fields.delaySeconds.integerValue || fields.delaySeconds.doubleValue || 0)
-            : 0;
-          return performRedirect({ url: targetUrl, title: title, delay: delayVal })
-            ? 'redirected'
-            : 'inactive';
-        }
+        var primaryUrl = currentHost === PRIMARY_HUB_HOST ? '/links.json' : CENTRAL_LINKS_URL;
+        var secondaryUrl = currentHost === PRIMARY_HUB_HOST ? null : '/links.json';
 
-        var scopedKey = currentHost ? currentHost + '/' + pathSlug : pathSlug;
-
-        fetchRedirectDoc(scopedKey)
-          .then(function (doc) {
-            var status = getDocStatus(doc);
-            if (status === 'redirected') return true;
-            if (status === 'inactive') return false;
-            if (scopedKey !== pathSlug) {
-              return fetchRedirectDoc(pathSlug).then(function (legacyDoc) {
-                var legacyStatus = getDocStatus(legacyDoc);
-                if (legacyStatus === 'redirected') return true;
-                if (legacyStatus === 'inactive') return false;
-                return checkLinksJsonFallback(pathSlug);
+        fetchJson(primaryUrl)
+          .then(function (data) {
+            if (data) return resolveFromData(data, currentHost, pathSlug);
+            if (secondaryUrl) {
+              return fetchJson(secondaryUrl).then(function (localData) {
+                if (localData) return resolveFromData(localData, currentHost, pathSlug);
+                redirectToFallback(DEFAULT_FALLBACK_URL);
+                return false;
               });
             }
-            return checkLinksJsonFallback(pathSlug);
-          })
-          .then(function (handled) {
-            if (handled === false) redirectToFallback();
+            redirectToFallback(DEFAULT_FALLBACK_URL);
+            return false;
           })
           .catch(function () {
-            checkLinksJsonFallback(pathSlug).then(function (ok) {
-              if (!ok) redirectToFallback();
-            });
+            redirectToFallback(DEFAULT_FALLBACK_URL);
           });
       })();
     </script>
